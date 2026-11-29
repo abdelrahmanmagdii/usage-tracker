@@ -33,6 +33,20 @@ pub async fn refresh_claude(manager: State<'_, ClaudeManager>) -> Result<ClaudeS
 }
 
 #[tauri::command]
+pub async fn disconnect_antigravity_statusline(
+    manager: State<'_, AntigravityManager>,
+) -> Result<ProviderState, String> {
+    manager.disconnect().await
+}
+
+#[tauri::command]
+pub async fn disconnect_claude_statusline(
+    manager: State<'_, ClaudeManager>,
+) -> Result<ClaudeState, String> {
+    manager.disconnect().await
+}
+
+#[tauri::command]
 pub async fn get_cursor_state(manager: State<'_, CursorManager>) -> Result<ProviderState, String> {
     Ok(manager.snapshot().await)
 }
@@ -336,8 +350,6 @@ pub fn set_reset_incoming(
 pub async fn quit_app(app: AppHandle) {
     let manager = app.state::<CodexManager>().inner().clone();
     manager.shutdown().await;
-    let antigravity = app.state::<AntigravityManager>().inner().clone();
-    antigravity.shutdown().await;
     app.exit(0);
 }
 

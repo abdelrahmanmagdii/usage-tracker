@@ -1,6 +1,6 @@
 import { Diamond, Gem, MousePointer2, Sparkle, Sparkles, Terminal, type LucideIcon } from "lucide-react";
 import type { CodexBackendState } from "../types/codex";
-import { deviceName, isWindows } from "./platform";
+import { deviceName } from "./platform";
 
 export const PROVIDER_IDS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity", "gemini"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
@@ -74,6 +74,8 @@ export type ProviderInfo = {
   /** Setup-guide status line: what UsageBar reads once connected, and the
    * step to take when the backend gave no diagnostic. */
   onboarding: { connected: string; signIn: string };
+  /** Set for tools that are off until turned on: why, shown in Settings. */
+  optInWarning?: string;
 };
 
 /**
@@ -99,13 +101,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Claude Code",
     accent: "claude",
     icon: Sparkles,
-    setup: "Run claude once and sign in. The Claude desktop app uses a different login.",
-    signedOutHint: isWindows
-      ? "the stored Claude Code login is stale. Open Claude Code to renew its login, then click Refresh. The desktop Claude app uses a different login than the `claude` CLI."
-      : "the stored Claude Code login is stale. Click Refresh — macOS may ask once to read the Keychain item Claude Code already keeps. Always Allow stops that sheet. The desktop Claude app uses a different login than the `claude` CLI.",
+    setup: "Install Claude Code, then click Connect so its status line passes your usage to UsageBar.",
+    signedOutHint: "Claude Code has not reported usage yet. Send a message in Claude Code and the meter updates on its own.",
     onboarding: {
-      connected: "Reading the login kept by the claude command-line tool",
-      signIn: "Sign in with the claude command-line tool",
+      connected: "Updated by Claude Code's status line while you use it",
+      signIn: "Click Connect to add UsageBar to Claude Code's status line",
     },
   },
   {
@@ -116,6 +116,8 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     // deviceName, not "Mac": the Windows build shows this list too.
     setup: `Sign in through the Cursor app on this ${deviceName}.`,
     signedOutHint: "the stored Cursor login was rejected. Sign in through the Cursor app, then retry.",
+    optInWarning:
+      "Off by default. Turning it on sends the login the Cursor app keeps to Cursor's internal dashboard API. Cursor's terms forbid accessing internal parts of its service; no bans are known for this, but the risk is yours.",
     onboarding: {
       connected: "Reading the login kept by the Cursor app",
       signIn: "Sign in through the Cursor app",
@@ -140,6 +142,8 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     icon: Diamond,
     setup: `Sign in to the Devin CLI (devin auth login) or the Devin Desktop app on this ${deviceName}, then pick that source in Settings › Accounts. The CLI is the default.`,
     signedOutHint: "the Devin login you chose was rejected. Sign in again in that app (the Devin Desktop app, or `devin auth login` for the CLI).",
+    optInWarning:
+      "Off by default. Turning it on sends the key the Devin CLI keeps to an undocumented Cognition status endpoint. No rule against this is known, but it is not an official API.",
     onboarding: {
       connected: "Reading the login of the Devin source chosen in Settings",
       signIn: "Sign in to the Devin source chosen in Settings (CLI or Desktop)",
@@ -150,11 +154,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Antigravity",
     accent: "antigravity",
     icon: Sparkle,
-    setup: "Open the Antigravity app and sign in. UsageBar reads quota from the running app.",
-    signedOutHint: "open the Antigravity app and sign in there. UsageBar reads quota from the running app.",
+    setup: "Open the Antigravity app, or click Connect so the agy CLI's status line passes its quota to UsageBar.",
+    signedOutHint: "the agy CLI has not reported quota yet. Run agy, or open the Antigravity app.",
     onboarding: {
-      connected: "Reading the login kept by Antigravity",
-      signIn: "Open the Antigravity app and sign in",
+      connected: "Reading the running Antigravity app, or the agy status line",
+      signIn: "Open the Antigravity app, or click Connect for the agy status line",
     },
   },
   {
@@ -166,12 +170,20 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     icon: Gem,
     setup: "Run gemini once and sign in with a paid/Workspace Google account (personal accounts no longer get quota access).",
     signedOutHint: "run `gemini` and sign in with a paid/Workspace Google account. Personal accounts no longer get quota access.",
+    optInWarning:
+      "Off by default. Turning it on sends your Gemini CLI login to Google's quota service, which Google's terms forbid for third-party tools and can get the account suspended.",
     onboarding: {
       connected: "Reading the login kept by the gemini CLI",
       signIn: "Run `gemini` and sign in",
     },
   },
 ];
+
+/** Claude reports "disconnected" until UsageBar is in its status line; its
+ * Retry then connects it. */
+export function retryLabel(state: CodexBackendState): string {
+  return state.connection === "disconnected" ? "Connect" : "Retry";
+}
 
 /** The backend's command and event names, which follow one scheme per tool. */
 export function providerChannels(id: ProviderId) {
@@ -190,17 +202,22 @@ export function providerChannels(id: ProviderId) {
 export function onboardingStatus(
   info: ProviderInfo,
   state: CodexBackendState,
-): { connected: boolean; detail: string } | null {
+): { connected: boolean; detail: string; action: string } | null {
   if (info.id !== "codex" && state.connection === "cli_not_found") return null;
   const connected = state.connection === "connected";
   return {
     connected,
     detail: connected ? info.onboarding.connected : state.diagnostic ?? info.onboarding.signIn,
+    action: retryLabel(state),
   };
 }
 
+/** Off until turned on in Settings (matching `OPT_IN` in prefs.rs): the tools
+ * whose catalog entry carries an `optInWarning`. */
 export function isVisible(prefs: AppPrefs, id: ProviderId): boolean {
-  return prefs.providers[id]?.visible !== false;
+  const pref = prefs.providers[id];
+  const optIn = PROVIDER_CATALOG.some((info) => info.id === id && info.optInWarning);
+  return optIn ? pref !== undefined && pref.visible !== false : pref?.visible !== false;
 }
 
 export function trayWindow(prefs: AppPrefs, id: ProviderId): string {

@@ -295,7 +295,8 @@ it("shows a weekly-only plan's window once, labelled as weekly", () => {
   expect(screen.getAllByText("64%")).toHaveLength(1);
 });
 
-it("labels other window lengths by their own duration, not as 5-hour", () => {
+it("labels other window lengths by their own duration, not as 5-hour", async () => {
+  withTauriPrefs({ cursor: { visible: true } });
   meter.state = { connection: "cli_not_found" };
   meter.buckets = [];
   otherMeters.cursor.state = { connection: "connected", updatedAt: now / 1000 };
@@ -305,12 +306,15 @@ it("labels other window lengths by their own duration, not as 5-hour", () => {
     },
   });
   render(<CodexWidget />);
+  await act(async () => {});
   expect(screen.getByText("30d")).toBeTruthy();
   expect(screen.queryByText("5h")).toBeNull();
   expect(screen.getByRole("meter", { name: "30-day quota remaining" })).toBeTruthy();
+  resetTauriPrefs();
 });
 
-it("gives a signed-in Gemini CLI its own card", () => {
+it("gives a signed-in Gemini CLI its own card once turned on", async () => {
+  withTauriPrefs({ gemini: { visible: true } });
   meter.state = { connection: "cli_not_found" };
   meter.buckets = [];
   otherMeters.gemini.state = { connection: "connected", updatedAt: now / 1000 };
@@ -319,23 +323,42 @@ it("gives a signed-in Gemini CLI its own card", () => {
       pro: { primary: { usedPercent: 30, windowDurationMins: 1_440, resetsAt: now / 1000 + 6 * 3600 } },
     },
   });
-  renderExpanded();
+  render(<CodexWidget />);
+  await act(async () => {});
+  fireEvent.mouseEnter(screen.getByRole("main"));
+  act(() => {
+    vi.advanceTimersByTime(250);
+  });
   expect(screen.getByText("Gemini CLI")).toBeTruthy();
   expect(screen.getAllByText("1d").length).toBeGreaterThan(0);
   expect(screen.getByRole("meter", { name: "1d quota remaining" })).toBeTruthy();
+  resetTauriPrefs();
 });
 
-it("says a stale Cursor reading is stale rather than live", () => {
+it("says a stale Cursor reading is stale rather than live", async () => {
+  withTauriPrefs({ cursor: { visible: true } });
   meter.state = { connection: "cli_not_found" };
   meter.buckets = [];
   otherMeters.cursor.state = { connection: "connected", updatedAt: now / 1000 - 3600 };
   otherMeters.cursor.buckets = extractRateLimitBuckets({
     rateLimitsByLimitId: { plan: { primary: { usedPercent: 41, windowDurationMins: 43_200 } } },
   });
-  renderExpanded();
+  render(<CodexWidget />);
+  await act(async () => {});
+  fireEvent.mouseEnter(screen.getByRole("main"));
+  act(() => {
+    vi.advanceTimersByTime(250);
+  });
   expect(screen.getByText("Stale reading")).toBeTruthy();
   expect(screen.queryByText("Live quota")).toBeNull();
+  resetTauriPrefs();
 });
+
+function resetTauriPrefs() {
+  ipc.mockReset();
+  ipc.mockResolvedValue(undefined);
+  Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+}
 
 function withTauriPrefs(providers: Record<string, { visible: boolean }>) {
   Object.defineProperty(window, "__TAURI_INTERNALS__", {

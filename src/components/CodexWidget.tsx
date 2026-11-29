@@ -74,6 +74,7 @@ function connectionStatus(
   readingStale: boolean,
   signIn: string,
   missing: string,
+  disconnected = "Reconnecting…",
 ): string {
   switch (state.connection) {
     case "connected":
@@ -82,6 +83,8 @@ function connectionStatus(
       return signIn;
     case "cli_not_found":
       return missing;
+    case "disconnected":
+      return disconnected;
     case "starting":
       return "Connecting…";
     default:
@@ -222,12 +225,14 @@ export function CodexWidget() {
             ? "Stale reading"
             : "Live quota"
           : antigravity.state.connection === "not_authenticated"
-            ? "Sign in to Antigravity"
+            ? "Waiting for agy"
             : antigravity.state.connection === "cli_not_found"
               ? "Antigravity missing"
               : antigravity.state.connection === "starting"
                 ? "Connecting…"
-                : "Reconnecting…";
+                : antigravity.state.connection === "disconnected"
+                  ? "Connect in UsageBar"
+                  : "Reconnecting…";
       const plan = planLabel(antigravity.state.account);
 
       const argonBuckets = antigravity.buckets.filter(
@@ -342,6 +347,8 @@ export function CodexWidget() {
       shortLabel: string;
       signIn: string;
       missing: string;
+      /** Claude reads "disconnected" until UsageBar is in its status line. */
+      disconnected?: string;
       meter: { state: CodexBackendState; buckets: RateLimitBucket[]; refresh: () => Promise<void> };
       buckets: RateLimitBucket[];
     }> = [
@@ -362,8 +369,9 @@ export function CodexWidget() {
         provider: "claude",
         name: "Claude Code",
         shortLabel: "Claude",
-        signIn: "Sign in to Claude",
-        missing: "Claude CLI missing",
+        signIn: "Waiting for Claude Code",
+        missing: "Claude Code missing",
+        disconnected: "Connect in UsageBar",
         meter: claude,
         buckets: claude.buckets,
       },
@@ -421,7 +429,7 @@ export function CodexWidget() {
         stale: state.connection !== "connected" || age?.stale === true,
         // OpenCode, Cursor and Devin used to say "Live quota" over a stale
         // reading and "Connecting…" when signed out.
-        status: connectionStatus(state, age?.stale === true, entry.signIn, entry.missing),
+        status: connectionStatus(state, age?.stale === true, entry.signIn, entry.missing, entry.disconnected),
         plan: planLabel(state.account),
         state,
         refresh: entry.meter.refresh,

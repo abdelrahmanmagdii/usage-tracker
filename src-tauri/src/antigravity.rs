@@ -4,16 +4,18 @@
 //! each serves it on a local language-server port while it is running. UsageBar
 //! asks that port first, so a sign-in done in the Antigravity app is enough.
 //!
-//! When nothing is running, it falls back to a still-valid access token
-//! Antigravity already keeps (Keychain item `gemini` / `antigravity`, then
-//! `~/.gemini/antigravity-cli/antigravity-oauth-token`) and asks Cloud Code
-//! for the same windows. UsageBar does not refresh or write that token. No
-//! running app and no usable token means the meter stays hidden. A missing
-//! tool is not an error. Background polls never show a Keychain sheet.
+//! When nothing is running, the Antigravity CLI's own status line feeds the
+//! meter: `agy` hands its quota to the status line command, and Connect sets
+//! that command to UsageBar (`usagebar --antigravity-statusline <profile>`),
+//! which saves the quota to a local file. A status line the user already had
+//! keeps drawing, run by UsageBar with the same JSON.
+//!
+//! UsageBar never reads or sends the Antigravity login, and never starts
+//! Antigravity itself. A missing tool is not an error.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use base64::Engine;
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Mutex, RwLock};
@@ -21,25 +23,23 @@ use tokio::sync::{Mutex, RwLock};
 use crate::accounts::{self, ActiveSource, Source};
 use crate::codex::process::ConnectionState;
 use crate::provider::{
-    finite_f64, http_client, now_unix_seconds, parse_reset_timestamp, rate_limits_map,
-    window_snapshot, ProviderState,
+    finite_f64, now_unix_seconds, parse_reset_timestamp, rate_limits_map, window_snapshot,
+    ProviderState,
+};
+use crate::statusline::{
+    modified_millis, read_settings, read_snapshot, statusline_command, statusline_entry,
+    write_settings,
 };
 use crate::tray;
 
-const QUOTA_URL: &str =
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+/// First argument that turns UsageBar into the Antigravity CLI's status line.
+pub const STATUSLINE_FLAG: &str = "--antigravity-statusline";
+const TOOL: &str = "antigravity";
 const LOCAL_STATUS_RPC: &str = "exa.language_server_pb.LanguageServerService/GetUserStatus";
 const LOCAL_QUOTA_RPC: &str =
     "exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "gemini";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_ACCOUNT: &str = "antigravity";
-const KEYRING_BASE64_PREFIX: &[u8] = b"go-keyring-base64:";
 const FIVE_HOUR_MINS: f64 = 300.0;
 const WEEKLY_MINS: f64 = 10_080.0;
-/// Refresh a minute before expiry so a poll does not race the token out.
-const EXPIRY_SKEW_SECS: f64 = 60.0;
 /// `lsof` and PowerShell normally answer in well under a second, but `lsof`
 /// can hang on an unreachable network mount. A poll must never wait on it.
 const LISTENER_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -48,30 +48,11 @@ const LISTENER_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 pub struct AntigravityManager {
     app: AppHandle,
     state: Arc<RwLock<ProviderState>>,
-    client: reqwest::Client,
     refresh_lock: Arc<Mutex<()>>,
-    token_cache: Arc<Mutex<Option<CachedAccessToken>>>,
     last_local_endpoint: Arc<Mutex<Option<LocalEndpoint>>>,
-    managed_hub: Arc<Mutex<Option<ManagedHub>>>,
-}
-
-struct ManagedHub {
-    child: tokio::process::Child,
-    hub_file: std::path::PathBuf,
-}
-
-#[derive(Clone)]
-struct CachedAccessToken {
-    access_token: String,
-    expires_at: f64,
-    /// Who the token belongs to; only the same person may reuse it.
-    identity: Option<String>,
-}
-
-/// The token a request is made with, and the stable identity bound to it.
-struct UsedToken {
-    access_token: String,
-    stable: String,
+    /// Modification times of the saved status line quota and settings.json
+    /// at the last check, so a new `agy` report refreshes the meter.
+    stamp: Arc<Mutex<Option<String>>>,
 }
 
 impl AntigravityManager {
@@ -79,20 +60,10 @@ impl AntigravityManager {
         Self {
             app,
             state: Arc::new(RwLock::new(crate::demo::initial_antigravity())),
-            client: http_client(),
             refresh_lock: Arc::new(Mutex::new(())),
-            token_cache: Arc::new(Mutex::new(None)),
             last_local_endpoint: Arc::new(Mutex::new(None)),
-            managed_hub: Arc::new(Mutex::new(None)),
+            stamp: Arc::new(Mutex::new(None)),
         }
-    }
-
-    pub async fn shutdown(&self) {
-        let Some(mut hub) = self.managed_hub.lock().await.take() else {
-            return;
-        };
-        let _ = hub.child.kill().await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hub.child.wait()).await;
     }
 
     pub async fn snapshot(&self) -> ProviderState {
@@ -123,19 +94,50 @@ impl AntigravityManager {
         self.last_local_endpoint.lock().await.as_ref() != Some(&newest)
     }
 
+    /// Whether `agy` saved new quota (or its settings changed) since the last
+    /// check. Only file metadata is read; the first call records a baseline.
+    pub async fn statusline_changed(&self) -> bool {
+        if crate::demo::enabled() {
+            return false;
+        }
+        let active = accounts::active(&self.app, "antigravity");
+        let stamp = [
+            crate::statusline::snapshot_path(TOOL, &active.id),
+            cli_dir(&active.source).map(|dir| dir.join("settings.json")),
+        ]
+        .map(|path| path.as_deref().and_then(modified_millis).unwrap_or(0))
+        .map(|millis| millis.to_string())
+        .join("|");
+        let mut last = self.stamp.lock().await;
+        let changed = last.as_ref().is_some_and(|previous| *previous != stamp);
+        *last = Some(stamp);
+        changed
+    }
+
     pub async fn refresh(&self) -> Result<ProviderState, String> {
-        self.refresh_with_prompt(false).await
+        self.refresh_inner(false).await
     }
 
-    /// User-initiated refresh (Retry). May show a Keychain sheet once.
+    /// User-initiated refresh (Retry / Connect): also adds UsageBar to the
+    /// Antigravity CLI's status line when it is not there yet.
     pub async fn refresh_from_user(&self) -> Result<ProviderState, String> {
-        self.refresh_with_prompt(true).await
+        self.refresh_inner(true).await
     }
 
-    async fn refresh_with_prompt(
-        &self,
-        allow_keychain_prompt: bool,
-    ) -> Result<ProviderState, String> {
+    /// Takes UsageBar back out of the Antigravity CLI's status line,
+    /// restoring the user's own command if there was one.
+    pub async fn disconnect(&self) -> Result<ProviderState, String> {
+        {
+            let _guard = self.refresh_lock.lock().await;
+            let source = accounts::active(&self.app, "antigravity");
+            if let Some(dir) = cli_dir(&source.source) {
+                remove_statusline(&dir.join("settings.json"), &source.id)?;
+            }
+        }
+        self.refresh().await
+    }
+
+    async fn refresh_inner(&self, connect: bool) -> Result<ProviderState, String> {
         if crate::demo::enabled() {
             return Ok(self.snapshot().await);
         }
@@ -155,15 +157,14 @@ impl AntigravityManager {
             return Ok(self.snapshot().await);
         }
         let missing = missing_message(&source);
-        let looks_at_app = matches!(source.source, Source::Default | Source::AntigravityApp);
-        if looks_at_app {
+        if matches!(source.source, Source::Default | Source::AntigravityApp) {
             let logged = logged_endpoints().await;
             *self.last_local_endpoint.lock().await = logged.first().cloned();
             if let Some(local) = fetch_local_usage(&logged).await {
                 self.publish_local(local, &source).await?;
                 return Ok(self.snapshot().await);
             }
-            // Only the running app was asked for: no cloud fallback.
+            // Only the running app was asked for.
             if source.source == Source::AntigravityApp {
                 if self.snapshot().await.updated_at.is_none() {
                     self.hide_missing(Some(missing)).await;
@@ -172,63 +173,97 @@ impl AntigravityManager {
             }
         }
 
-        // No editor/IDE hub is running: start a hidden `agy --hub` process so
-        // Antigravity quota stays live without opening VS Code or the IDE.
-        // Only the Automatic choice may start the vendor CLI.
-        if source.source.uses_default_cli() {
-            if let Some(endpoint) = self.ensure_managed_hub().await {
-                let client = local_http_client();
-                if let Some(local) = probe_endpoints(&client, &[endpoint]).await {
-                    *self.last_local_endpoint.lock().await =
-                        logged_endpoints().await.into_iter().next();
-                    self.publish_local(local, &source).await?;
-                    return Ok(self.snapshot().await);
-                }
-                // Signed out or unusable: don't keep an idle hub running.
-                self.shutdown().await;
-            }
-        }
-
-        // The app and the CLI are closed. No login hides the meter. An
-        // unreadable store keeps a meter that is already showing, but never
-        // makes a fresh reading for an account it could not verify.
-        let stored = load_credentials(&source.source, allow_keychain_prompt).await;
-        let has_shown = self.snapshot().await.updated_at.is_some();
-        let used = match login_action(stored, has_shown) {
-            LoginAction::Hide => {
+        // The app is closed: the Antigravity CLI's status line is the only
+        // other source.
+        let Some(dir) = cli_dir(&source.source).filter(|dir| dir.is_dir()) else {
+            if self.snapshot().await.updated_at.is_none() {
                 self.hide_missing(Some(missing)).await;
-                return Ok(self.snapshot().await);
             }
-            LoginAction::KeepLast => return Ok(self.snapshot().await),
-            LoginAction::UseStored(token) => match self.resolve_access_token(&token).await {
-                Ok(used) => used,
-                Err(_) => {
-                    self.hide_missing(Some(missing)).await;
-                    return Ok(self.snapshot().await);
-                }
-            },
+            return Ok(self.snapshot().await);
         };
-        let access_token = used.access_token.clone();
-
-        let payload = match self.fetch_quota(&access_token).await {
-            Ok(payload) => payload,
-            Err(QuotaFetch::Unauthorized) => {
-                self.hide_missing(None).await;
+        let settings = dir.join("settings.json");
+        let ours = std::env::current_exe()
+            .map_err(|error| format!("UsageBar could not locate its own program: {error}"))
+            .and_then(|exe| our_command(&exe, &source.id));
+        let linked = ours
+            .clone()
+            .and_then(|ours| sync_statusline(&settings, &ours, &source.id, connect));
+        match linked {
+            Ok(true) => {}
+            Ok(false) => {
+                self.set_connection(
+                    ConnectionState::Disconnected,
+                    Some(format!(
+                        "Click Connect to let the Antigravity CLI pass its quota to UsageBar while the Antigravity app is closed. This sets UsageBar as the agy status line in {}; any status line you already have keeps working.",
+                        settings.display()
+                    )),
+                )
+                .await;
                 return Ok(self.snapshot().await);
             }
-            Err(QuotaFetch::Failed(message)) => {
-                if self.snapshot().await.updated_at.is_none() {
-                    self.hide_missing(None).await;
-                    return Ok(self.snapshot().await);
-                }
-                self.set_connection(ConnectionState::Error, Some(message.clone()))
+            Err(error) => {
+                let manual = ours
+                    .map(|ours| {
+                        format!(
+                            " To connect by hand, add \"statusLine\": {{\"type\": \"command\", \"command\": {}, \"enabled\": true}} to that file.",
+                            Value::from(ours)
+                        )
+                    })
+                    .unwrap_or_default();
+                let message = format!(
+                    "UsageBar could not update {}: {error}.{manual}",
+                    settings.display()
+                );
+                self.set_connection(ConnectionState::Disconnected, Some(message.clone()))
                     .await;
                 return Err(message);
             }
-        };
+        }
 
-        let context = accounts::context_from("antigravity", &source, Some(&used.stable), None);
-        self.publish("Antigravity", payload, &source, &context)
+        let Some(saved) = crate::statusline::snapshot_path(TOOL, &source.id)
+            .and_then(|path| read_snapshot(&path))
+        else {
+            if self.snapshot().await.updated_at.is_none() {
+                self.set_connection(
+                    ConnectionState::NotAuthenticated,
+                    Some("Connected. Run agy and the meter fills in; while the Antigravity app is open, UsageBar reads the app instead.".into()),
+                )
+                .await;
+            }
+            return Ok(self.snapshot().await);
+        };
+        let saved_at = saved
+            .get("savedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(now_unix_seconds);
+        let current = self.snapshot().await;
+        // A newer reading from the running app stays until agy reports again.
+        if current.connection == ConnectionState::Connected
+            && current
+                .updated_at
+                .is_some_and(|updated| updated >= saved_at)
+        {
+            return Ok(current);
+        }
+        let payload = statusline_groups(
+            saved.get("quota").unwrap_or(&Value::Null),
+            now_unix_seconds() as f64,
+        );
+        let context = accounts::context_from(
+            "antigravity",
+            &source,
+            saved.get("stable").and_then(Value::as_str),
+            saved
+                .get("masked")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        );
+        let plan = saved
+            .get("plan")
+            .and_then(Value::as_str)
+            .unwrap_or("Antigravity")
+            .to_owned();
+        self.publish(&plan, payload, &source, &context, saved_at)
             .await?;
         Ok(self.snapshot().await)
     }
@@ -243,8 +278,14 @@ impl AntigravityManager {
                 .as_ref()
                 .and_then(|(_, masked)| masked.clone()),
         );
-        self.publish(&local.plan, local.payload, source, &context)
-            .await
+        self.publish(
+            &local.plan,
+            local.payload,
+            source,
+            &context,
+            now_unix_seconds(),
+        )
+        .await
     }
 
     async fn publish(
@@ -253,6 +294,7 @@ impl AntigravityManager {
         payload: Value,
         source: &ActiveSource,
         context: &accounts::AccountContext,
+        updated_at: u64,
     ) -> Result<(), String> {
         let Some(normalized) = normalize_usage(&payload) else {
             let message = "Antigravity did not report any quota windows".to_owned();
@@ -270,7 +312,7 @@ impl AntigravityManager {
                 "planType": plan,
             })));
             state.rate_limits = Some(normalized.rate_limits.clone());
-            state.updated_at = Some(now_unix_seconds());
+            state.updated_at = Some(updated_at);
         }
         if let Some(alerts) = self.app.try_state::<crate::alerts::UsageAlerts>() {
             alerts
@@ -287,72 +329,13 @@ impl AntigravityManager {
         Ok(())
     }
 
-    async fn resolve_access_token(&self, token: &OAuthToken) -> Result<UsedToken, String> {
-        let now = now_unix_seconds() as f64;
-        let cached = self.token_cache.lock().await.clone();
-        match pick_access_token(token, cached.as_ref(), now) {
-            TokenChoice::Stored => {
-                self.store_cached_token(token).await;
-                Ok(UsedToken {
-                    access_token: token.access_token.clone(),
-                    stable: token_stable(token),
-                })
-            }
-            TokenChoice::Cached(access_token) => Ok(UsedToken {
-                access_token,
-                stable: token_stable(token),
-            }),
-            TokenChoice::Expired => Err("Antigravity token is not usable".to_owned()),
-        }
-    }
-
     /// Drop the meter. No running Antigravity session and no usable token.
     async fn hide_missing(&self, diagnostic: Option<String>) {
-        *self.token_cache.lock().await = None;
         {
             let mut state = self.state.write().await;
             crate::provider::conceal_provider(&mut state, diagnostic);
         }
         self.emit_state().await;
-    }
-
-    async fn store_cached_token(&self, token: &OAuthToken) {
-        let expires_at = token
-            .expires_at
-            .unwrap_or(now_unix_seconds() as f64 + 3_600.0);
-        *self.token_cache.lock().await = Some(CachedAccessToken {
-            access_token: token.access_token.clone(),
-            expires_at,
-            identity: token.identity.clone(),
-        });
-    }
-
-    async fn fetch_quota(&self, access_token: &str) -> Result<Value, QuotaFetch> {
-        let response = self
-            .client
-            .post(QUOTA_URL)
-            .bearer_auth(access_token)
-            .header("Content-Type", "application/json")
-            .json(&json!({}))
-            .send()
-            .await
-            .map_err(|error| {
-                QuotaFetch::Failed(format!("Antigravity usage request failed: {error}"))
-            })?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(QuotaFetch::Unauthorized);
-        }
-        if !status.is_success() {
-            return Err(QuotaFetch::Failed(format!(
-                "Antigravity usage endpoint returned HTTP {status}"
-            )));
-        }
-        response.json().await.map_err(|error| {
-            QuotaFetch::Failed(format!(
-                "Antigravity usage response was not valid JSON: {error}"
-            ))
-        })
     }
 
     async fn set_connection(&self, connection: ConnectionState, diagnostic: Option<String>) {
@@ -373,89 +356,6 @@ impl AntigravityManager {
         let _ = self.app.emit("antigravity://state", state);
         tray::refresh_unified_tray(&self.app).await;
     }
-
-    async fn ensure_managed_hub(&self) -> Option<LocalEndpoint> {
-        {
-            let mut slot = self.managed_hub.lock().await;
-            if let Some(hub) = slot.as_mut() {
-                if hub.child.try_wait().ok().flatten().is_none() {
-                    if let Ok(text) = std::fs::read_to_string(&hub.hub_file) {
-                        if let Some(endpoint) = parse_daemon_hub(&text) {
-                            return Some(endpoint);
-                        }
-                    }
-                    return None;
-                }
-                *slot = None;
-            }
-        }
-
-        let agy = find_agy_cli()?;
-        let home = crate::platform::home_dir()?;
-        let port = pick_free_loopback_port()?;
-        let hub_file = home
-            .join(".gemini/antigravity/daemon")
-            .join(format!("hub_{port}.json"));
-
-        let mut command = tokio::process::Command::new(agy);
-        command
-            .args([
-                "--hub",
-                &format!("--hub-port={port}"),
-                "--app_data_dir=antigravity",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(target_os = "windows")]
-        command.creation_flags(0x08000000);
-
-        let mut child = command.spawn().ok()?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut ready = None;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&hub_file) {
-                if let Some(endpoint) = parse_daemon_hub(&text) {
-                    ready = Some(endpoint);
-                    break;
-                }
-            }
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-
-        if ready.is_some() {
-            *self.managed_hub.lock().await = Some(ManagedHub { child, hub_file });
-            ready
-        } else {
-            let _ = child.kill().await;
-            None
-        }
-    }
-}
-
-fn find_agy_cli() -> Option<std::path::PathBuf> {
-    if let Some(home) = crate::platform::home_dir() {
-        let name = if cfg!(target_os = "windows") {
-            "agy.exe"
-        } else {
-            "agy"
-        };
-        let bundled = home.join(".gemini/bin").join(name);
-        if bundled.is_file() {
-            return Some(bundled);
-        }
-    }
-    which::which("agy").ok()
-}
-
-fn pick_free_loopback_port() -> Option<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
-    (port != 0).then_some(port)
 }
 
 struct LocalUsage {
@@ -695,6 +595,11 @@ fn daemon_hub_endpoints_in(daemon_dir: &std::path::Path) -> Vec<LocalEndpoint> {
         }
     }
     endpoints
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn parse_daemon_hub(text: &str) -> Option<LocalEndpoint> {
@@ -1049,328 +954,265 @@ fn split_host_port(address: &str) -> Option<(&str, &str)> {
     Some((host, port))
 }
 
-enum QuotaFetch {
-    Unauthorized,
-    Failed(String),
-}
-
-struct OAuthToken {
-    access_token: String,
-    /// Parsed so tests can see the stored shape. UsageBar does not refresh with it.
-    #[allow(dead_code)]
-    refresh_token: Option<String>,
-    expires_at: Option<f64>,
-    /// `iss` and `sub` from an id token, when the file has one. Metadata only.
-    identity: Option<String>,
-}
-
-impl OAuthToken {
-    fn is_expired(&self, now: f64) -> bool {
-        match self.expires_at {
-            Some(expires_at) => expires_at - EXPIRY_SKEW_SECS <= now,
-            None => false,
-        }
-    }
-}
-
-enum CredentialRead {
-    Found(OAuthToken),
-    Absent,
-    Unavailable(String),
-}
-
-enum LoginAction {
-    Hide,
-    KeepLast,
-    UseStored(OAuthToken),
-}
-
-#[derive(Debug, PartialEq)]
-enum TokenChoice {
-    Stored,
-    Cached(String),
-    Expired,
-}
-
-fn token_stable(token: &OAuthToken) -> String {
-    token
-        .identity
-        .clone()
-        .unwrap_or_else(|| accounts::credential_stable(&token.access_token))
-}
-
 fn missing_message(source: &ActiveSource) -> String {
     match source.source {
-        Source::Default => "No Antigravity login was found on this computer".to_owned(),
+        Source::Default => "No Antigravity app or CLI was found on this computer".to_owned(),
         Source::AntigravityApp => {
             "The Antigravity app is not running. Open it to read its quota.".to_owned()
         }
-        _ => format!("No Antigravity login was found for “{}”.", source.label),
+        _ => format!(
+            "No Antigravity CLI folder was found for “{}”.",
+            source.label
+        ),
     }
 }
 
-/// The stored login is what Antigravity is using now, so a still-valid one
-/// wins. Preferring the cache kept sending a token Antigravity had already
-/// replaced (after a re-login, possibly for another account) until it aged
-/// out. The cache only covers a stored token that has since expired, and only
-/// when both name the same person.
-fn pick_access_token(
-    stored: &OAuthToken,
-    cached: Option<&CachedAccessToken>,
-    now: f64,
-) -> TokenChoice {
-    if !stored.is_expired(now) {
-        return TokenChoice::Stored;
-    }
-    match cached {
-        Some(cached)
-            if cached.expires_at - EXPIRY_SKEW_SECS > now
-                && stored.identity.is_some()
-                && stored.identity == cached.identity =>
-        {
-            TokenChoice::Cached(cached.access_token.clone())
-        }
-        _ => TokenChoice::Expired,
-    }
-}
-
-/// No stored login hides the meter. An unreadable store keeps the last
-/// reading and never makes a fresh one.
-fn login_action(read: CredentialRead, has_shown_usage: bool) -> LoginAction {
-    match read {
-        CredentialRead::Found(token) => LoginAction::UseStored(token),
-        CredentialRead::Absent => LoginAction::Hide,
-        CredentialRead::Unavailable(_) if has_shown_usage => LoginAction::KeepLast,
-        CredentialRead::Unavailable(_) => LoginAction::Hide,
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn classify_keychain_status(code: i32) -> CredentialRead {
-    if crate::provider::keychain_login_absent(code) {
-        return CredentialRead::Absent;
-    }
-    CredentialRead::Unavailable(format!(
-        "The Antigravity login could not be read from the keychain (status {code})"
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn read_keychain_password(allow_prompt: bool) -> CredentialRead {
-    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
-    use security_framework::os::macos::keychain::SecKeychain;
-    let _no_prompt = if allow_prompt {
-        None
-    } else {
-        SecKeychain::disable_user_interaction().ok()
-    };
-    let mut opts = ItemSearchOptions::new();
-    opts.class(ItemClass::generic_password())
-        .service(KEYCHAIN_SERVICE)
-        .account(KEYCHAIN_ACCOUNT)
-        .load_data(true);
-    if !allow_prompt {
-        opts.skip_authenticated_items(true);
-    }
-    match opts.search() {
-        Ok(results) => {
-            for result in results {
-                let SearchResult::Data(bytes) = result else {
-                    continue;
-                };
-                return match parse_oauth_bytes(&bytes) {
-                    Some(token) => CredentialRead::Found(token),
-                    None => CredentialRead::Absent,
-                };
-            }
-            CredentialRead::Absent
-        }
-        Err(error) => classify_keychain_status(error.code()),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_keychain_password(_allow_prompt: bool) -> CredentialRead {
-    CredentialRead::Absent
-}
-
-async fn load_from_keychain(allow_prompt: bool) -> CredentialRead {
-    match tokio::task::spawn_blocking(move || read_keychain_password(allow_prompt)).await {
-        Ok(read) => read,
-        Err(error) => {
-            CredentialRead::Unavailable(format!("Keychain lookup was cancelled: {error}"))
-        }
-    }
-}
-
-fn default_token_file() -> Option<std::path::PathBuf> {
-    let home = crate::platform::home_dir()?;
-    Some(home.join(".gemini/antigravity-cli/antigravity-oauth-token"))
-}
-
-async fn load_from_file(path: Option<std::path::PathBuf>) -> CredentialRead {
-    let Some(path) = path else {
-        return CredentialRead::Unavailable(
-            "The home directory is unavailable, so the Antigravity token file could not be located"
-                .to_owned(),
-        );
-    };
-    match crate::platform::read_capped(&path, crate::platform::CREDENTIAL_FILE_LIMIT).await {
-        Ok(bytes) => classify_token_file(&bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CredentialRead::Absent,
-        Err(error) => {
-            CredentialRead::Unavailable(format!("Could not read {}: {error}", path.display()))
-        }
-    }
-}
-
-/// Which stores a selection may read. A pinned source never falls through to
-/// another one.
-async fn load_credentials(source: &Source, allow_keychain_prompt: bool) -> CredentialRead {
+/// The Antigravity CLI folder (holding its `settings.json`) for a selection.
+fn cli_dir(source: &Source) -> Option<PathBuf> {
     match source {
-        Source::Directory(root) => {
-            load_from_file(Some(accounts::marker_path(root, "antigravity-oauth-token"))).await
-        }
-        Source::AntigravityKeychain => load_from_keychain(allow_keychain_prompt).await,
-        Source::Default => {
-            let file = load_from_file(default_token_file()).await;
-            let keychain = load_from_keychain(allow_keychain_prompt).await;
-            combine_reads(keychain, file, now_unix_seconds() as f64)
-        }
-        _ => CredentialRead::Absent,
+        Source::Directory(root) => Some(root.clone()),
+        Source::Default => Some(
+            crate::platform::home_dir()?
+                .join(".gemini")
+                .join("antigravity-cli"),
+        ),
+        _ => None,
     }
 }
 
-fn combine_reads(first: CredentialRead, second: CredentialRead, now: f64) -> CredentialRead {
-    match (first, second) {
-        (CredentialRead::Found(first), CredentialRead::Found(second)) => {
-            CredentialRead::Found(freshest(first, second, now))
-        }
-        (CredentialRead::Found(found), _) | (_, CredentialRead::Found(found)) => {
-            CredentialRead::Found(found)
-        }
-        (CredentialRead::Unavailable(reason), _) | (_, CredentialRead::Unavailable(reason)) => {
-            CredentialRead::Unavailable(reason)
-        }
-        _ => CredentialRead::Absent,
+/// `<exe> --antigravity-statusline <profile>`. `agy` splits the command on
+/// spaces without honoring quotes on Windows, so the program path must not
+/// contain any; Windows gets the short (8.3) form of a path that does.
+fn our_command(exe: &Path, profile: &str) -> Result<String, String> {
+    let path = crate::statusline::command_path(&short_path(exe));
+    if path.contains(' ') {
+        return Err(format!(
+            "the Antigravity CLI cannot run a program whose path has spaces ({path})"
+        ));
     }
+    Ok(format!("{path} {STATUSLINE_FLAG} {profile}"))
 }
 
-fn freshest(first: OAuthToken, second: OAuthToken, now: f64) -> OAuthToken {
-    match (!first.is_expired(now), !second.is_expired(now)) {
-        (true, false) => first,
-        (false, true) => second,
-        _ => {
-            if second.expires_at.unwrap_or(0.0) > first.expires_at.unwrap_or(0.0) {
-                second
-            } else {
-                first
+#[cfg(target_os = "windows")]
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buffer` holds `buffer.len()` u16s.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 || len as usize >= buffer.len() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn short_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn is_ours(command: &str) -> bool {
+    command.contains(&format!(" {STATUSLINE_FLAG} "))
+}
+
+/// Where the user's own status line command waits while UsageBar runs it.
+fn previous_path(profile: &str) -> Option<PathBuf> {
+    crate::statusline::valid_profile(profile).then_some(())?;
+    Some(crate::statusline::data_dir(TOOL)?.join(format!("{profile}.previous.json")))
+}
+
+fn previous_command(profile: &str) -> Option<String> {
+    read_snapshot(&previous_path(profile)?)?
+        .get("command")?
+        .as_str()
+        .filter(|command| !command.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether UsageBar is the Antigravity CLI's status line after this call. An
+/// entry of ours that points at an old program path is repaired; `install`
+/// also adds one, keeping a status line the user had to run after ours.
+fn sync_statusline(path: &Path, ours: &str, profile: &str, install: bool) -> Result<bool, String> {
+    let mut settings = read_settings(path)?;
+    let current = statusline_command(&settings).map(str::to_owned);
+    match current.as_deref() {
+        Some(command) if command == ours => return Ok(true),
+        Some(command)
+            if !install && crate::statusline::other_copy_alive(command, ours, STATUSLINE_FLAG) =>
+        {
+            return Ok(true)
+        }
+        Some(command) if is_ours(command) => {}
+        _ if !install => return Ok(false),
+        Some(command) if !command.trim().is_empty() => {
+            let path = previous_path(profile).ok_or("UsageBar's data folder is unavailable")?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            crate::statusline::write_atomically(
+                &path,
+                json!({ "command": command }).to_string().as_bytes(),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        _ => {}
+    }
+    let line = statusline_entry(&mut settings)?;
+    line["type"] = json!("command");
+    line["command"] = json!(ours);
+    if install {
+        line["enabled"] = json!(true);
+    }
+    write_settings(path, &settings)?;
+    Ok(true)
+}
+
+/// Restores the status line UsageBar replaced, or removes the one it added.
+fn remove_statusline(path: &Path, profile: &str) -> Result<(), String> {
+    let mut settings = read_settings(path)?;
+    if !statusline_command(&settings).is_some_and(is_ours) {
+        return Ok(());
+    }
+    match previous_command(profile) {
+        Some(previous) => settings["statusLine"]["command"] = json!(previous),
+        None => {
+            if let Some(root) = settings.as_object_mut() {
+                root.remove("statusLine");
             }
         }
     }
-}
-
-/// The CLI rewrites its token file when it refreshes. Bytes that do not
-/// decode at all are most likely that rewrite in progress, a passing failure
-/// that keeps the last meter; a decoded payload without a token is no login.
-fn classify_token_file(bytes: &[u8]) -> CredentialRead {
-    let Some(payload) = decode_keyring_payload(bytes) else {
-        return CredentialRead::Unavailable(
-            "The Antigravity token file could not be parsed".to_owned(),
-        );
-    };
-    match parse_oauth_value(&payload) {
-        Some(token) => CredentialRead::Found(token),
-        None => CredentialRead::Absent,
+    write_settings(path, &settings)?;
+    if let Some(path) = previous_path(profile) {
+        let _ = std::fs::remove_file(path);
     }
+    Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn parse_oauth_bytes(bytes: &[u8]) -> Option<OAuthToken> {
-    let payload = decode_keyring_payload(bytes)?;
-    parse_oauth_value(&payload)
-}
-
-fn decode_keyring_payload(bytes: &[u8]) -> Option<Value> {
-    let trimmed = trim_bytes(bytes);
-    if let Some(rest) = trimmed.strip_prefix(KEYRING_BASE64_PREFIX) {
-        let decoded = decode_base64(rest)?;
-        return serde_json::from_slice(&decoded).ok();
-    }
-    if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
-        return Some(value);
-    }
-    let decoded = decode_base64(trimmed)?;
-    serde_json::from_slice(&decoded).ok()
-}
-
-fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(input).ok()?.trim();
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(text))
-        .ok()
-}
-
-fn trim_bytes(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(0);
-    let end = bytes
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    &bytes[start..end]
-}
-
-fn parse_oauth_value(value: &Value) -> Option<OAuthToken> {
-    let token = value.get("token").unwrap_or(value);
-    let access_token = token
-        .get("access_token")
-        .or_else(|| token.get("accessToken"))
-        .and_then(Value::as_str)
-        .and_then(non_empty)?;
-    let refresh_token = token
-        .get("refresh_token")
-        .or_else(|| token.get("refreshToken"))
-        .and_then(Value::as_str)
-        .and_then(non_empty);
-    let expires_at = token
-        .get("expiry")
-        .or_else(|| token.get("expires_at"))
-        .or_else(|| token.get("expiresAt"))
-        .and_then(parse_expiry);
-    let identity = token
-        .get("id_token")
-        .or_else(|| token.get("idToken"))
-        .and_then(Value::as_str)
-        .map(accounts::jwt_subject)
-        .and_then(|(subject, issuer)| {
-            subject.map(|subject| format!("jwt:{}:{subject}", issuer.unwrap_or_default()))
-        });
-    Some(OAuthToken {
-        access_token,
-        refresh_token,
-        expires_at,
-        identity,
-    })
-}
-
-fn parse_expiry(value: &Value) -> Option<f64> {
-    if let Some(number) = finite_f64(Some(value)) {
-        if number > 10_000_000_000.0 {
-            return Some(number / 1_000.0);
+/// Entry point when the Antigravity CLI runs UsageBar as its status line.
+/// Saves only the quota, plan and a hashed account id (never the email), then
+/// draws the user's own status line if UsageBar replaced one.
+pub fn statusline_main(args: &[String]) -> i32 {
+    use std::io::Write;
+    let input = crate::statusline::read_stdin();
+    let parsed: Option<Value> = serde_json::from_slice(&input).ok();
+    let profile = args
+        .first()
+        .map(String::as_str)
+        .filter(|profile| crate::statusline::valid_profile(profile));
+    if let (Some(profile), Some(value)) = (profile, &parsed) {
+        let quota = value.get("quota").filter(|quota| quota.is_object());
+        let path = crate::statusline::snapshot_path(TOOL, profile);
+        if let (Some(path), Some(quota)) = (path, quota) {
+            let _ = crate::statusline::save_snapshot(
+                &path,
+                quota,
+                snapshot_extra(value),
+                now_unix_seconds(),
+            );
         }
-        return Some(number);
     }
-    parse_reset_timestamp(Some(value))
+    if let Some(previous) = profile.and_then(previous_command) {
+        return run_previous(&previous, &input);
+    }
+    let mut out = std::io::stdout();
+    if let Some(value) = &parsed {
+        let _ = writeln!(out, "{}", status_text(value));
+    }
+    let _ = out.flush();
+    0
 }
 
-fn non_empty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+fn snapshot_extra(value: &Value) -> Map<String, Value> {
+    let mut extra = Map::new();
+    if let Some(plan) = value.get("plan_tier").and_then(Value::as_str) {
+        extra.insert("plan".into(), json!(plan));
+    }
+    if let Some(email) = value.get("email").and_then(Value::as_str) {
+        extra.insert(
+            "stable".into(),
+            json!(accounts::credential_stable(
+                &email.trim().to_ascii_lowercase()
+            )),
+        );
+        if let Some(masked) = accounts::mask_email(email) {
+            extra.insert("masked".into(), json!(masked));
+        }
+    }
+    extra
+}
+
+/// Runs the user's own status line with the same JSON. Its output goes
+/// straight to `agy`, and its exit code is ours.
+fn run_previous(command: &str, input: &[u8]) -> i32 {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "windows")]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new("cmd");
+        child.arg("/C").raw_arg(command).creation_flags(0x0800_0000);
+        child
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut child = {
+        let mut child = Command::new("sh");
+        child.arg("-c").arg(command);
+        child
+    };
+    let Ok(mut child) = child.stdin(Stdio::piped()).spawn() else {
+        return 1;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    child
+        .wait()
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1)
+}
+
+/// The status line shown when the user had none of their own.
+fn status_text(value: &Value) -> String {
+    let mut parts: Vec<String> = value
+        .pointer("/model/display_name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    for (key, label) in [("gemini-5h", "5h"), ("gemini-weekly", "week")] {
+        if let Some(remaining) = value
+            .pointer(&format!("/quota/{key}/remaining_fraction"))
+            .and_then(Value::as_f64)
+        {
+            parts.push(format!("{label} {:.0}%", (1.0 - remaining) * 100.0));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Turns the saved status line quota (`{"gemini-5h": {remaining_fraction,
+/// reset_time}, ...}`) into the quota-summary shape `normalize_usage` reads,
+/// so both sources produce the same windows. A window whose reset time has
+/// passed reads as unused.
+fn statusline_groups(quota: &Value, now: f64) -> Value {
+    let groups: Vec<Value> = quota
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, bucket)| bucket.is_object())
+        .map(|(key, bucket)| {
+            let mut bucket = if bucket_reset(bucket).is_some_and(|reset| reset <= now) {
+                json!({ "remaining_fraction": 1.0 })
+            } else {
+                bucket.clone()
+            };
+            bucket["bucketId"] = json!(key);
+            json!({ "displayName": key, "buckets": [bucket] })
+        })
+        .collect();
+    json!({ "groups": groups })
 }
 
 struct NormalizedUsage {
@@ -1628,54 +1470,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_wrapped_golang_token_and_rfc3339_expiry() {
-        let raw = json!({
-            "token": {
-                "access_token": "ya29.abc",
-                "refresh_token": "1//xyz",
-                "expiry": "2099-01-01T00:00:00Z"
-            }
-        });
-        let token = parse_oauth_value(&raw).expect("token");
-        assert_eq!(token.access_token, "ya29.abc");
-        assert_eq!(token.refresh_token.as_deref(), Some("1//xyz"));
-        assert!(token.expires_at.expect("expiry") > 1_000_000_000.0);
-        assert!(!token.is_expired(1_700_000_000.0));
-    }
-
-    #[test]
-    fn reads_flat_token_and_go_keyring_wrapper() {
-        let flat = json!({
-            "access_token": "abc",
-            "refreshToken": "def",
-            "expiresAt": 1_773_331_200_000_i64
-        });
-        let token = parse_oauth_value(&flat).expect("flat");
-        assert_eq!(token.access_token, "abc");
-        assert_eq!(token.refresh_token.as_deref(), Some("def"));
-        assert_eq!(token.expires_at, Some(1_773_331_200.0));
-
-        let json = br#"{"token":{"access_token":"from-b64","refresh_token":"r"}}"#;
-        let wrapped = [
-            KEYRING_BASE64_PREFIX,
-            base64::engine::general_purpose::STANDARD
-                .encode(json)
-                .as_bytes(),
-        ]
-        .concat();
-        let parsed = parse_oauth_bytes(&wrapped).expect("b64");
-        assert_eq!(parsed.access_token, "from-b64");
-        assert_eq!(parsed.refresh_token.as_deref(), Some("r"));
-    }
-
-    #[test]
-    fn empty_or_garbage_credentials_are_absent() {
-        assert!(parse_oauth_bytes(b"").is_none());
-        assert!(parse_oauth_bytes(b"not-json").is_none());
-        assert!(parse_oauth_value(&json!({ "token": { "access_token": "" } })).is_none());
-    }
-
-    #[test]
     fn normalizes_gemini_and_third_party_windows() {
         let payload = json!({
             "groups": [
@@ -1925,12 +1719,6 @@ server.go:569] Language server listening on random port at 53573 for HTTP
     }
 
     #[test]
-    fn picks_a_non_zero_loopback_port() {
-        let port = pick_free_loopback_port().expect("free port");
-        assert!(port > 0);
-    }
-
-    #[test]
     fn reads_daemon_hub_metadata_files() {
         let payload = r#"{"pid":66920,"httpsPort":57704,"httpPort":57698,"lsVersion":"2.34.0","csrfToken":"token-abc"}"#;
         assert_eq!(
@@ -2012,20 +1800,6 @@ server.go:569] Language server listening on random port at 53573 for HTTP
         });
         assert_eq!(plan_from_status(&status), "Google AI Pro");
         assert_eq!(plan_from_status(&json!({})), "Antigravity");
-    }
-
-    #[test]
-    fn a_suppressed_keychain_prompt_counts_as_no_login() {
-        for code in [-25300, -128, -25308] {
-            assert!(
-                matches!(classify_keychain_status(code), CredentialRead::Absent),
-                "status {code} must hide the meter"
-            );
-        }
-        assert!(matches!(
-            classify_keychain_status(-25293),
-            CredentialRead::Unavailable(_)
-        ));
     }
 
     #[test]
@@ -2230,92 +2004,6 @@ server.go:569] Language server listening on random port at 53573 for HTTP
     }
 
     #[test]
-    fn a_half_written_token_file_keeps_the_last_meter() {
-        for partial in [
-            &b""[..],
-            b"{\"token\":{\"access_tok",
-            b"go-keyring-base64:eyJ0b2tl",
-        ] {
-            assert!(matches!(
-                classify_token_file(partial),
-                CredentialRead::Unavailable(_)
-            ));
-        }
-        assert!(matches!(
-            classify_token_file(br#"{"token":{"refresh_token":"r"}}"#),
-            CredentialRead::Absent
-        ));
-        assert!(matches!(
-            classify_token_file(br#"{"token":{"access_token":"ya29"}}"#),
-            CredentialRead::Found(_)
-        ));
-        // With the Keychain empty, a half-written file is still not a sign-out.
-        assert!(matches!(
-            combine_reads(
-                CredentialRead::Absent,
-                classify_token_file(b"{"),
-                1_800_000_000.0
-            ),
-            CredentialRead::Unavailable(_)
-        ));
-    }
-
-    fn token(access: &str, expires_at: f64, identity: Option<&str>) -> OAuthToken {
-        OAuthToken {
-            access_token: access.into(),
-            refresh_token: None,
-            expires_at: Some(expires_at),
-            identity: identity.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn a_valid_stored_token_beats_the_cache() {
-        let now = 1_800_000_000.0;
-        let cached = CachedAccessToken {
-            access_token: "old-session".into(),
-            expires_at: now + 1_800.0,
-            identity: Some("jwt::a".into()),
-        };
-        let fresh = token("new-session", now + 3_600.0, Some("jwt::b"));
-        assert_eq!(
-            pick_access_token(&fresh, Some(&cached), now),
-            TokenChoice::Stored
-        );
-        let expired_same = token("stale", now - 10.0, Some("jwt::a"));
-        assert_eq!(
-            pick_access_token(&expired_same, Some(&cached), now),
-            TokenChoice::Cached("old-session".into())
-        );
-        assert_eq!(
-            pick_access_token(&expired_same, None, now),
-            TokenChoice::Expired
-        );
-    }
-
-    #[test]
-    fn an_expired_token_for_b_never_borrows_the_cached_token_of_a() {
-        let now = 1_800_000_000.0;
-        let cached = CachedAccessToken {
-            access_token: "token-a".into(),
-            expires_at: now + 1_800.0,
-            identity: Some("jwt::a".into()),
-        };
-        assert_eq!(
-            pick_access_token(
-                &token("token-b", now - 10.0, Some("jwt::b")),
-                Some(&cached),
-                now
-            ),
-            TokenChoice::Expired
-        );
-        assert_eq!(
-            pick_access_token(&token("token-b", now - 10.0, None), Some(&cached), now),
-            TokenChoice::Expired
-        );
-    }
-
-    #[test]
     fn local_identity_comes_from_the_user_status_only() {
         let status = json!({ "userStatus": { "userId": "u-9", "email": "Dana@Example.com", "userTier": { "name": "Pro" } } });
         let (stable, masked) = local_identity(&status).unwrap();
@@ -2333,54 +2021,105 @@ server.go:569] Language server listening on random port at 53573 for HTTP
         assert!(local_identity(&Value::Null).is_none());
     }
 
-    fn stored_token() -> OAuthToken {
-        token("ya29", 9_999_999_999.0, None)
+    #[test]
+    fn status_line_quota_maps_to_the_same_windows_as_the_app() {
+        let quota = json!({
+            "gemini-5h": { "remaining_fraction": 0.75, "reset_time": "2099-01-01T00:00:00Z", "reset_in_seconds": 10 },
+            "gemini-weekly": { "remaining_fraction": 0.2, "reset_time": "2099-01-02T00:00:00Z" },
+            "3p-5h": { "remaining_fraction": 0.0, "reset_time": "2000-01-01T00:00:00Z" },
+            "3p-weekly": "garbage"
+        });
+        let limits = normalize_usage(&statusline_groups(&quota, 1_800_000_000.0))
+            .unwrap()
+            .rate_limits;
+        let by_id = &limits["rateLimitsByLimitId"];
+        assert_eq!(by_id["gemini-5h"]["primary"]["usedPercent"], 25.0);
+        assert_eq!(by_id["gemini-weekly"]["secondary"]["usedPercent"], 80.0);
+        assert_eq!(by_id["gemini-weekly"]["limitName"], "Gemini");
+        // A reset window reads as unused, and garbage is skipped.
+        assert_eq!(by_id["3p-5h"]["primary"]["usedPercent"], 0.0);
+        assert!(by_id["3p-5h"]["primary"].get("resetsAt").is_none());
+        assert!(by_id.get("3p-weekly").is_none());
     }
 
     #[test]
-    fn an_unreadable_antigravity_store_keeps_the_last_reading_only() {
-        assert!(matches!(
-            login_action(CredentialRead::Absent, true),
-            LoginAction::Hide
-        ));
-        assert!(matches!(
-            login_action(CredentialRead::Unavailable("busy".into()), false),
-            LoginAction::Hide
-        ));
-        assert!(matches!(
-            login_action(CredentialRead::Unavailable("busy".into()), true),
-            LoginAction::KeepLast
-        ));
-        assert!(matches!(
-            login_action(CredentialRead::Found(stored_token()), false),
-            LoginAction::UseStored(_)
-        ));
+    fn the_status_line_keeps_quota_and_a_hashed_account_only() {
+        let value = json!({ "plan_tier": "Google AI Pro", "email": "Dana@Example.com" });
+        let extra = snapshot_extra(&value);
+        assert_eq!(extra["plan"], "Google AI Pro");
+        assert_eq!(extra["masked"], "D***@Example.com");
+        assert!(!extra["stable"].as_str().unwrap().contains("example"));
+        assert_eq!(
+            status_text(&json!({
+                "model": { "display_name": "Gemini 3" },
+                "quota": { "gemini-5h": { "remaining_fraction": 0.75 } }
+            })),
+            "Gemini 3 · 5h 25%"
+        );
     }
 
     #[test]
-    fn pinned_sources_read_only_their_own_store() {
+    fn the_command_never_needs_quotes() {
+        assert_eq!(
+            our_command(Path::new("/opt/usagebar"), "default").unwrap(),
+            "/opt/usagebar --antigravity-statusline default"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(our_command(Path::new("/a b/usagebar"), "default").is_err());
+    }
+
+    #[test]
+    fn connecting_keeps_the_users_status_line_and_disconnecting_restores_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        let read =
-            |source: &Source| tauri::async_runtime::block_on(load_credentials(source, false));
-        assert!(matches!(
-            read(&Source::Directory(root.clone())),
-            CredentialRead::Absent
-        ));
-        std::fs::write(
-            root.join("antigravity-oauth-token"),
-            br#"{"access_token":"ya29.file"}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            read(&Source::Directory(root.clone())),
-            CredentialRead::Found(token) if token.access_token == "ya29.file"
-        ));
-        assert!(matches!(
-            read(&Source::AntigravityApp),
-            CredentialRead::Absent
-        ));
-        assert!(matches!(read(&Source::Unavailable), CredentialRead::Absent));
-        let _ = std::fs::remove_dir_all(&root);
+        let path = tmp.path().join("settings.json");
+        // A profile id no real install uses, so the sidecar never collides.
+        let profile = format!("test-{}", std::process::id());
+        let ours = format!("/opt/usagebar --antigravity-statusline {profile}");
+        let original = r#"{"theme":"dark","statusLine":{"type":"command","command":"node ~/line.js","enabled":false}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        assert!(!sync_statusline(&path, &ours, &profile, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        assert!(sync_statusline(&path, &ours, &profile, true).unwrap());
+        let settings = read_settings(&path).unwrap();
+        assert_eq!(statusline_command(&settings), Some(ours.as_str()));
+        assert_eq!(settings["statusLine"]["enabled"], true);
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(
+            previous_command(&profile).as_deref(),
+            Some("node ~/line.js")
+        );
+
+        // A moved app is repaired without forgetting the user's command.
+        let moved = format!("/new/usagebar --antigravity-statusline {profile}");
+        assert!(sync_statusline(&path, &moved, &profile, false).unwrap());
+        assert_eq!(
+            statusline_command(&read_settings(&path).unwrap()),
+            Some(moved.as_str())
+        );
+        assert_eq!(
+            previous_command(&profile).as_deref(),
+            Some("node ~/line.js")
+        );
+
+        remove_statusline(&path, &profile).unwrap();
+        let settings = read_settings(&path).unwrap();
+        assert_eq!(statusline_command(&settings), Some("node ~/line.js"));
+        assert!(previous_command(&profile).is_none());
+
+        // Without a status line of their own, disconnecting removes ours.
+        std::fs::write(&path, "{}").unwrap();
+        assert!(sync_statusline(&path, &ours, &profile, true).unwrap());
+        remove_statusline(&path, &profile).unwrap();
+        assert_eq!(read_settings(&path).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn the_cli_folder_follows_the_selection() {
+        let root = PathBuf::from("profiles").join("agy");
+        assert_eq!(cli_dir(&Source::Directory(root.clone())), Some(root));
+        assert_eq!(cli_dir(&Source::AntigravityApp), None);
+        assert_eq!(cli_dir(&Source::Unavailable), None);
     }
 }

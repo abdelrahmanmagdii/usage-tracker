@@ -226,12 +226,9 @@ pub fn should_refresh(
 pub enum Trigger {
     /// Nothing beyond the staleness schedule.
     None,
-    /// The meter has likely moved (Claude Code was used since the last
-    /// reading). Refresh now, with ordinary failure bookkeeping.
-    Due,
-    /// The stored login was rewritten (a token rotation or fresh sign-in), so
-    /// earlier failures say nothing about the next attempt: refresh now from a
-    /// clean slate.
+    /// The provider's source was rewritten (a token rotation, a fresh sign-in,
+    /// or new usage saved by Claude Code's status line), so earlier failures
+    /// say nothing about the next attempt: refresh now from a clean slate.
     LoginChanged,
     /// A new local server launched (Antigravity on Windows). A refresh that
     /// does not land is retried after `LOCAL_LAUNCH_RETRY_SECS` instead of
@@ -273,7 +270,7 @@ impl Schedule {
         match trigger {
             Trigger::None if !self.due(now, updated_at) => return false,
             Trigger::LoginChanged => self.consecutive_failures = 0,
-            Trigger::None | Trigger::Due | Trigger::LocalLaunch => {}
+            Trigger::None | Trigger::LocalLaunch => {}
         }
         self.last_attempt = now;
         true
@@ -395,41 +392,25 @@ impl Meter for ClaudeManager {
         Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
     }
 
-    /// A shorter tick than the other providers: each one checks whether
-    /// Claude Code rewrote its login and whether it has been used since the
-    /// last reading. Claude has no push channel like Codex's App Server, so
-    /// without the second check the meter trailed `/usage` by up to five
-    /// minutes during a busy session.
+    /// A short tick: Claude Code's status line writes new usage to a local
+    /// file, and each tick checks only that file's modification time.
     fn tick_secs(&self) -> u64 {
         10
     }
 
     fn trigger(
         &self,
-        now: u64,
-        updated_at: Option<u64>,
-        schedule: Schedule,
-        due: bool,
+        _now: u64,
+        _updated_at: Option<u64>,
+        _schedule: Schedule,
+        _due: bool,
     ) -> BoxFuture<'_, Trigger> {
         Box::pin(async move {
-            // Checked on every tick, due or not: each call also records the
-            // stamp the next one compares against.
-            if self.login_changed().await {
-                return Trigger::LoginChanged;
+            if self.source_changed().await {
+                Trigger::LoginChanged
+            } else {
+                Trigger::None
             }
-            if !due
-                && self
-                    .active_refresh_due(
-                        now,
-                        updated_at,
-                        schedule.last_attempt,
-                        schedule.consecutive_failures,
-                    )
-                    .await
-            {
-                return Trigger::Due;
-            }
-            Trigger::None
         })
     }
 }
@@ -475,7 +456,10 @@ impl Meter for AntigravityManager {
         _due: bool,
     ) -> BoxFuture<'_, Trigger> {
         Box::pin(async move {
-            if self.should_poll_local_launch().await {
+            // Checked first: each call also records the stamp the next compares against.
+            if self.statusline_changed().await {
+                Trigger::LoginChanged
+            } else if self.should_poll_local_launch().await {
                 Trigger::LocalLaunch
             } else {
                 Trigger::None
@@ -671,7 +655,7 @@ mod tests {
         let mut schedule = Schedule::starting_at(now);
         schedule.finish(now, false, Trigger::None);
         assert_eq!(schedule.consecutive_failures, 2);
-        schedule.finish(now, false, Trigger::Due);
+        schedule.finish(now, false, Trigger::None);
         assert_eq!(schedule.consecutive_failures, 3);
         schedule.finish(now, true, Trigger::None);
         assert_eq!(schedule.consecutive_failures, 0);
@@ -694,20 +678,6 @@ mod tests {
         // try comes on the short spacing rather than the old backoff.
         schedule.finish(now, false, Trigger::LoginChanged);
         assert_eq!(schedule.consecutive_failures, 1);
-    }
-
-    #[test]
-    fn activity_refreshes_fresh_data_with_ordinary_bookkeeping() {
-        let now = 1_000_000;
-        let mut schedule = Schedule {
-            last_attempt: now - 20,
-            consecutive_failures: 2,
-        };
-        assert!(schedule.begin(now, Some(now - 30), Trigger::Due));
-        assert_eq!(schedule.last_attempt, now);
-        assert_eq!(schedule.consecutive_failures, 2);
-        schedule.finish(now, false, Trigger::Due);
-        assert_eq!(schedule.consecutive_failures, 3);
     }
 
     #[test]

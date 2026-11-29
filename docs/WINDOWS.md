@@ -44,12 +44,12 @@ At least one provider must have a supported local login to show real usage.
 | Provider | Windows login source |
 | --- | --- |
 | Codex | A working `codex` command on PATH, using its existing CLI login and App Server. Verify `codex --version`, and sign in through the CLI if necessary. |
-| Claude Code | `%USERPROFILE%\.claude\.credentials.json`, or `.credentials.json` in `CLAUDE_CONFIG_DIR` when set. Sign in through Claude Code; the Claude desktop app uses a separate login. |
-| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`. Sign in inside Cursor. |
+| Claude Code | A `%USERPROFILE%\.claude` folder (or `CLAUDE_CONFIG_DIR`). Click **Connect** so Claude Code's status line passes usage to UsageBar; this edits that folder's `settings.json`. Works when Claude Code runs status lines through Git Bash (its default when Git Bash is installed). |
+| Cursor | Off by default (see the README). When turned on: `%APPDATA%\Cursor\User\globalStorage\state.vscdb`. Sign in inside Cursor. |
 | OpenCode Go | `%USERPROFILE%\.local\share\opencode\auth.json`, or `%XDG_DATA_HOME%\opencode\auth.json`. Requires a Go login, rather than a Zen entry. |
-| Devin CLI | `%USERPROFILE%\.local\share\devin\credentials.toml`, or `%XDG_DATA_HOME%\devin\credentials.toml`. Requires a CLI that writes this supported format. |
-| Antigravity | Keep the signed-in Windows app or IDE running. UsageBar discovers its loopback listener and, for newer IDE builds, reads the short-lived local CSRF token from Antigravity's own session log. A still-valid token in `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` is also supported. |
-| Gemini CLI | `%USERPROFILE%\.gemini\oauth_creds.json`. Sign in with Google in the Gemini CLI; API-key and Vertex AI auth have no quota to read. |
+| Devin CLI | Off by default (see the README). When turned on: `%USERPROFILE%\.local\share\devin\credentials.toml`, or `%XDG_DATA_HOME%\devin\credentials.toml`. Requires a CLI that writes this supported format. |
+| Antigravity | Keep the signed-in Windows app or IDE running. UsageBar discovers its loopback listener and, for newer IDE builds, reads the short-lived local CSRF token from Antigravity's own session log. With the app closed, click **Connect** so the `agy` CLI's status line (`%USERPROFILE%\.gemini\antigravity-cli\settings.json`) passes its quota to UsageBar. |
+| Gemini CLI | Off by default (see the README). When turned on: `%USERPROFILE%\.gemini\oauth_creds.json`. API-key and Vertex AI auth have no quota to read. |
 
 Windows home directories use `USERPROFILE`, with `HOME` as a fallback.
 macOS Keychain integration is skipped on Windows. Tools installed and signed in

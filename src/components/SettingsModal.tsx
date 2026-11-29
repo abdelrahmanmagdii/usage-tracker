@@ -25,6 +25,31 @@ import { deviceName, isWindows, notificationSettings, trayName } from "../lib/pl
 import { useDialogFocus } from "./useDialogFocus";
 import { AccountSettings } from "./AccountSettings";
 
+/** Undoes Connect: takes UsageBar out of a tool's status line. */
+function StatusLineSetting({ tool, command }: { tool: string; command: string }) {
+  const [note, setNote] = useState<string | null>(null);
+  const disconnect = () => {
+    if (!inTauri()) return;
+    void invoke(command).then(
+      () => setNote(`Disconnected. Click Connect in the ${tool} section to reconnect.`),
+      (reason) => setNote(typeof reason === "string" && reason ? reason : "Could not disconnect."),
+    );
+  };
+  return (
+    <div className="setting-group">
+      <span className="setting-label">{tool} status line</span>
+      <p className="setting-hint">
+        {tool} passes its usage to UsageBar through its status line. Disconnecting puts
+        back the status line you had before.
+      </p>
+      <button className="secondary-button" onClick={disconnect}>
+        Disconnect from {tool}
+      </button>
+      {note ? <p className="setting-hint" role="status">{note}</p> : null}
+    </div>
+  );
+}
+
 type TrayWindow = {
   id: string;
   label: string;
@@ -393,7 +418,7 @@ export function SettingsModal({
                 ? found
                   ? `Shown in the popover and ${trayName}.`
                   : `On — looking for a login on this ${deviceName}.`
-                : "Hidden. Turn on to track this tool.";
+                : tool.optInWarning ?? "Hidden. Turn on to track this tool.";
               return (
                 <Toggle
                   key={tool.id}
@@ -407,6 +432,13 @@ export function SettingsModal({
           </div>
 
           <AccountSettings />
+
+          {isVisible(prefs, "claude") ? (
+            <StatusLineSetting tool="Claude Code" command="disconnect_claude_statusline" />
+          ) : null}
+          {isVisible(prefs, "antigravity") ? (
+            <StatusLineSetting tool="Antigravity CLI" command="disconnect_antigravity_statusline" />
+          ) : null}
 
           {PROVIDER_CATALOG.map((tool) =>
             isVisible(prefs, tool.id) ? (

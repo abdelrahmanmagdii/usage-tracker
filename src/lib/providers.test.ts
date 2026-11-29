@@ -53,15 +53,16 @@ describe("missingProviders", () => {
       devin: { connection: "connected" },
       antigravity: { connection: "error" },
     });
-    expect(missing.map((item) => item.id)).toEqual(["claude", "devin"]);
-    expect(missing[0]?.detail).toMatch(/claude/);
+    // Cursor and Gemini CLI are off until turned on, so they are listed as turned off too.
+    expect(missing.map((item) => item.id)).toEqual(["claude", "cursor", "devin", "gemini"]);
+    expect(missing[0]?.detail).toMatch(/Claude Code/);
     expect(missing[1]?.detail).toMatch(/Settings/);
   });
 });
 
 describe("missingProviders with a backend note", () => {
   it("leads with the selected source's own diagnostic and keeps the setup step", () => {
-    const missing = missingProviders(DEFAULT_PREFS, {
+    const missing = missingProviders(withVisible(DEFAULT_PREFS, "devin", true), {
       devin: { connection: "cli_not_found", diagnostic: "Devin Desktop is not signed in for “Devin Desktop”" },
     });
     const devin = missing.find((item) => item.id === "devin");
@@ -111,6 +112,7 @@ describe("onboardingStatus", () => {
     expect(onboardingStatus(providerById("codex"), { connection: "cli_not_found" })).toEqual({
       connected: false,
       detail: "Sign in with the codex CLI, then retry",
+      action: "Retry",
     });
   });
 
@@ -119,11 +121,13 @@ describe("onboardingStatus", () => {
     expect(onboardingStatus(gemini, { connection: "connected" })).toEqual({
       connected: true,
       detail: "Reading the login kept by the gemini CLI",
+      action: "Retry",
     });
     expect(onboardingStatus(gemini, { connection: "error", diagnostic: "Quota API returned 403" })?.detail).toBe(
       "Quota API returned 403",
     );
     expect(onboardingStatus(gemini, { connection: "not_authenticated" })?.detail).toBe("Run `gemini` and sign in");
+    expect(onboardingStatus(providerById("claude"), { connection: "disconnected" })?.action).toBe("Connect");
   });
 });
 
