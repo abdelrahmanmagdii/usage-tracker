@@ -237,7 +237,10 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
     if matches!(
         (provider, id),
         ("claude", "claude-keychain" | "claude-file")
-            | ("antigravity", "antigravity-keychain" | "antigravity-file" | "antigravity-app")
+            | (
+                "antigravity",
+                "antigravity-keychain" | "antigravity-file" | "antigravity-app"
+            )
     ) {
         return builtin(provider, DEFAULT_ID);
     }
@@ -246,10 +249,7 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
     }
     let (label, source) = match (provider, id) {
         ("claude", DEFAULT_ID) => ("Default Claude Code folder", Source::Default),
-        ("antigravity", DEFAULT_ID) => (
-            "Automatic (agy status line)",
-            Source::Default,
-        ),
+        ("antigravity", DEFAULT_ID) => ("Automatic (agy status line)", Source::Default),
         ("devin", DEFAULT_ID) => ("Devin CLI (default)", Source::Default),
         ("devin", "devin-desktop") => (
             "Devin Desktop",

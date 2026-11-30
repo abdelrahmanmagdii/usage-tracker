@@ -179,7 +179,10 @@ impl AntigravityManager {
                     if self.snapshot().await.updated_at.is_none() {
                         self.set_connection(
                             ConnectionState::NotAuthenticated,
-                            Some("Connected. Run agy and the meter fills in from its status line.".into()),
+                            Some(
+                                "Connected. Run agy and the meter fills in from its status line."
+                                    .into(),
+                            ),
                         )
                         .await;
                     }
@@ -345,7 +348,6 @@ fn our_command(exe: &Path, profile: &str) -> Result<String, String> {
     }
     Ok(format!("{path} {STATUSLINE_FLAG} {profile}"))
 }
-
 
 fn is_ours(command: &str) -> bool {
     command.contains(&format!(" {STATUSLINE_FLAG} "))

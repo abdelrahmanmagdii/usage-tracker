@@ -47,7 +47,13 @@ const WINDOWS_SHIM_EXTENSIONS: [&str; 3] = ["cmd", "bat", "ps1"];
 /// Where npm and WinGet keep the real `claude.exe`, relative to the folder of
 /// the launcher script on PATH (the same list T3 Code checks).
 const CLAUDE_SHIM_TARGETS: [&[&str]; 2] = [
-    &["node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"],
+    &[
+        "node_modules",
+        "@anthropic-ai",
+        "claude-code",
+        "bin",
+        "claude.exe",
+    ],
     &[
         "..",
         "Packages",
@@ -55,7 +61,6 @@ const CLAUDE_SHIM_TARGETS: [&[&str]; 2] = [
         "claude.exe",
     ],
 ];
-
 
 /// Where a tool's program is installed. Apps opened from Finder get launchd's
 /// minimal PATH, so the usual install folders are checked by name too. On
@@ -80,10 +85,17 @@ pub fn find(name: &str) -> Option<PathBuf> {
     }
     if cfg!(target_os = "windows") {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            candidates.push(PathBuf::from(appdata).join("npm").join(format!("{name}.cmd")));
+            candidates.push(
+                PathBuf::from(appdata)
+                    .join("npm")
+                    .join(format!("{name}.cmd")),
+            );
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let links = PathBuf::from(local).join("Microsoft").join("WinGet").join("Links");
+            let links = PathBuf::from(local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links");
             candidates.push(links.join(&exe));
             candidates.push(links.join(format!("{name}.cmd")));
         }
@@ -109,7 +121,11 @@ fn runnable(path: PathBuf, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let dir = path.parent()?;
     CLAUDE_SHIM_TARGETS
         .iter()
-        .map(|segments| segments.iter().fold(dir.to_path_buf(), |path, part| path.join(part)))
+        .map(|segments| {
+            segments
+                .iter()
+                .fold(dir.to_path_buf(), |path, part| path.join(part))
+        })
         .find(|candidate| is_file(candidate))
 }
 
@@ -187,7 +203,10 @@ pub async fn claude_usage(
         .spawn()
         .map_err(|error| format!("Claude Code could not be started: {error}"))?;
     let mut stdin = child.stdin.take().ok_or("Claude Code has no input pipe")?;
-    let stdout = child.stdout.take().ok_or("Claude Code has no output pipe")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Claude Code has no output pipe")?;
 
     let requests = [
         json!({ "type": "control_request", "request_id": "usagebar-init", "request": { "subtype": "initialize" } }),
@@ -333,7 +352,10 @@ mod tests {
             .join("Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe")
             .join("claude.exe");
         let found = winget_exe.clone();
-        assert_eq!(runnable(winget, move |path| path == found), Some(winget_exe));
+        assert_eq!(
+            runnable(winget, move |path| path == found),
+            Some(winget_exe)
+        );
         // A script whose program is missing is skipped, never run through a shell.
         assert_eq!(runnable(npm, |_| false), None);
         // A real program is used as is.
@@ -351,9 +373,16 @@ mod tests {
             with_account(Err("no limits".into()), Some(&signed_in)).unwrap_err(),
             "no limits"
         );
-        let usage = ClaudeUsage { rate_limits: json!({}), plan: Some("pro".into()), email: None };
+        let usage = ClaudeUsage {
+            rate_limits: json!({}),
+            plan: Some("pro".into()),
+            email: None,
+        };
         assert_eq!(
-            with_account(Ok(usage), Some(&signed_in)).unwrap().email.as_deref(),
+            with_account(Ok(usage), Some(&signed_in))
+                .unwrap()
+                .email
+                .as_deref(),
             Some("a@b.c")
         );
     }
@@ -379,7 +408,10 @@ mod tests {
         assert!(usage_answer(&api_key).unwrap().is_err());
 
         let error = json!({ "type": "control_response", "response": { "subtype": "error", "request_id": "usagebar-usage", "error": "not logged in" } });
-        assert!(usage_answer(&error).unwrap().unwrap_err().contains("not logged in"));
+        assert!(usage_answer(&error)
+            .unwrap()
+            .unwrap_err()
+            .contains("not logged in"));
     }
 
     /// Asks the real installed `claude` once. Run with
@@ -394,6 +426,4 @@ mod tests {
         assert!(usage.plan.is_some());
         assert!(usage.email.is_some());
     }
-
-
 }

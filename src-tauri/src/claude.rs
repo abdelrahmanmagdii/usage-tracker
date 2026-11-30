@@ -170,7 +170,13 @@ impl ClaudeManager {
                 Some((at, saved.get("quota").cloned().unwrap_or(Value::Null)))
             });
         let probe = self
-            .check_usage(&source, &dir, now, connect, statusline.as_ref().map(|(at, _)| *at))
+            .check_usage(
+                &source,
+                &dir,
+                now,
+                connect,
+                statusline.as_ref().map(|(at, _)| *at),
+            )
             .await;
 
         let Some((rate_limits, updated_at)) = combine(probe.as_ref(), statusline.as_ref(), now)
@@ -211,7 +217,9 @@ impl ClaudeManager {
                 .and_then(|reading| reading.usage.email.as_deref())
                 .and_then(accounts::mask_email),
         };
-        let plan = probe.as_ref().and_then(|reading| reading.usage.plan.clone());
+        let plan = probe
+            .as_ref()
+            .and_then(|reading| reading.usage.plan.clone());
         {
             let mut state = self.state.write().await;
             state.connection = ConnectionState::Connected;
@@ -506,8 +514,8 @@ fn probe_due(probe: &ProbeState, now: u64, user: bool, statusline_at: Option<u64
     if probe.last_attempt != 0 && now.saturating_sub(probe.last_attempt) < spacing {
         return false;
     }
-    let live = statusline_at
-        .is_some_and(|at| now.saturating_sub(at) < crate::registry::STALE_AFTER_SECS);
+    let live =
+        statusline_at.is_some_and(|at| now.saturating_sub(at) < crate::registry::STALE_AFTER_SECS);
     let recent = probe
         .last
         .as_ref()
@@ -584,7 +592,13 @@ fn normalize_statusline(limits: &Value, now: u64) -> Value {
     let mut by_id = Map::new();
     for (key, id, kind, minutes, name) in [
         ("five_hour", "session", "primary", 300.0, None),
-        ("seven_day", "weekly-all", "secondary", 10_080.0, Some("All models")),
+        (
+            "seven_day",
+            "weekly-all",
+            "secondary",
+            10_080.0,
+            Some("All models"),
+        ),
     ] {
         let Some(window) = limits.get(key) else {
             continue;
@@ -635,7 +649,13 @@ fn normalize_usage(raw: &Value) -> Value {
     if by_id.is_empty() {
         for (key, id, kind, duration, name) in [
             ("five_hour", "session", "primary", 300.0, None),
-            ("seven_day", "weekly-all", "secondary", 10_080.0, Some("All models")),
+            (
+                "seven_day",
+                "weekly-all",
+                "secondary",
+                10_080.0,
+                Some("All models"),
+            ),
         ] {
             let Some(window) = raw.get(key) else { continue };
             let Some(used) = window.get("utilization").and_then(Value::as_f64) else {
@@ -989,7 +1009,10 @@ mod tests {
         let by_id = limits["rateLimitsByLimitId"].as_object().unwrap();
         assert_eq!(by_id["session"]["primary"]["usedPercent"], 40.0);
         assert_eq!(by_id["weekly-all"]["secondary"]["usedPercent"], 30.0);
-        assert_eq!(by_id["weekly-scoped-fable"]["secondary"]["usedPercent"], 25.0);
+        assert_eq!(
+            by_id["weekly-scoped-fable"]["secondary"]["usedPercent"],
+            25.0
+        );
 
         // An older status line report loses to a newer check.
         let stale = (NOV_18 - 60, live.1.clone());

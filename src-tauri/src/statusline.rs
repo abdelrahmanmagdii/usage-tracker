@@ -63,8 +63,7 @@ fn short_path(path: &Path) -> PathBuf {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut buffer = vec![0u16; 1024];
     // SAFETY: `wide` is NUL-terminated and `buffer` holds `buffer.len()` units.
-    let len =
-        unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
     if len == 0 || len as usize >= buffer.len() {
         return path.to_path_buf();
     }
