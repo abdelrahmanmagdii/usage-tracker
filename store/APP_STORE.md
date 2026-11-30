@@ -105,12 +105,12 @@ Launch at Login may be unavailable in the App Store sandbox; the app is fully us
 5. EXTERNAL SERVICES
 UsageBar does not operate a backend. Quota is never sent to the developer.
 - Codex: local `codex app-server --stdio` on this Mac.
-- Claude Code: none. Claude Code's status line passes usage to UsageBar locally.
+- Claude Code: none. The user's own claude program reports usage when asked, and its status line can pass usage to UsageBar locally.
 - Cursor (off by default): local login database to https://api2.cursor.sh
 - OpenCode Go: local auth.json to https://opencode.ai/zen/go/v1/usage
 - Devin CLI (off by default): local credentials.toml to the CLI's API server (typically https://server.codeium.com)
-- Antigravity: none. Quota comes from the running Antigravity app on this Mac, or from the agy CLI's status line.
-- Gemini CLI (off by default): OAuth token from ~/.gemini/oauth_creds.json only to https://cloudcode-pa.googleapis.com. UsageBar does not refresh that token.
+- Antigravity: none. Quota comes only from what the user's agy CLI passes to its status line.
+- Gemini CLI: none. The meter is retired and reads nothing.
 - Tibo Watch (optional reset radar): public JSON at https://raw.githubusercontent.com/abdelrahmanmagdii/usage-tracker/main/data/resets.json, plus public Bluesky posts via https://public.api.bsky.app
 No payment processor. No UsageBar authentication. HTTPS only; ITSAppUsesNonExemptEncryption is false.
 

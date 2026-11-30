@@ -137,6 +137,73 @@ fn widget_origin(
     }
 }
 
+/// After this long without keyboard, mouse or trackpad input, nobody is
+/// looking, so background checks that make a tool contact its vendor pause
+/// (as T3 Code pauses provider refreshes without a focused client).
+pub const AWAY_AFTER_SECS: u64 = 10 * 60;
+
+/// Whether the user has been away for `AWAY_AFTER_SECS`. Unknown counts as
+/// present, so a platform without an idle timer keeps checking.
+pub fn user_away() -> bool {
+    idle_secs().is_some_and(|secs| secs >= AWAY_AFTER_SECS)
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(source_state: i32, event_type: u32) -> f64;
+}
+
+/// Seconds since the last keyboard, mouse or trackpad input in this session.
+#[cfg(target_os = "macos")]
+pub fn idle_secs() -> Option<u64> {
+    // kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType.
+    // SAFETY: a pure query with no pointers.
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct LASTINPUTINFO {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+/// Seconds since the last keyboard or mouse input in this session.
+#[cfg(target_os = "windows")]
+pub fn idle_secs() -> Option<u64> {
+    let mut info = LASTINPUTINFO {
+        cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dw_time: 0,
+    };
+    // SAFETY: `info` is a valid, correctly sized LASTINPUTINFO.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return None;
+    }
+    // Both are milliseconds since boot and wrap together after 49.7 days.
+    // SAFETY: a pure query with no arguments.
+    let now = unsafe { GetTickCount() };
+    Some(u64::from(now.wrapping_sub(info.dw_time)) / 1_000)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn idle_secs() -> Option<u64> {
+    None
+}
+
 /// Native Windows tools store their dot-directories under USERPROFILE.
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -219,5 +286,15 @@ mod tests {
         let small = (0, 0, 640, 400);
         assert_eq!(widget_origin((100, 100, 800, 500), small, true), (0, 0));
         assert_eq!(widget_origin((100, 100, 800, 500), small, false), (0, 0));
+    }
+
+    #[test]
+    fn the_idle_timer_answers_without_panicking() {
+        // A headless machine may report anything; it must never panic, and a
+        // reading is a plausible number of seconds.
+        if let Some(secs) = idle_secs() {
+            assert!(secs < 400 * 24 * 60 * 60);
+        }
+        let _ = user_away();
     }
 }

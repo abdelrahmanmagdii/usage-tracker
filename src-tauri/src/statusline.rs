@@ -24,13 +24,14 @@ pub fn main(args: &[String]) -> Option<i32> {
     }
 }
 
+/// UsageBar's own data folder.
+pub fn app_data_dir() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join(APP_DIR))
+}
+
 /// Folder holding one tool's saved readings.
 pub fn data_dir(tool: &str) -> Option<PathBuf> {
-    Some(
-        dirs::data_dir()?
-            .join(APP_DIR)
-            .join(format!("{tool}-statusline")),
-    )
+    Some(app_data_dir()?.join(format!("{tool}-statusline")))
 }
 
 /// Where the status line process saves one profile's quota.
@@ -47,10 +48,46 @@ pub fn valid_profile(profile: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// The program path as it goes into a status line command. Forward slashes
-/// keep Git Bash and `sh` from eating Windows backslashes.
+/// The program path as it goes into a status line command: the short (8.3)
+/// form on Windows, so a path under `Program Files` needs no quotes (neither
+/// PowerShell nor `agy` runs a quoted path), and forward slashes, which keep
+/// Git Bash and `sh` from eating Windows backslashes.
 pub fn command_path(exe: &Path) -> String {
-    exe.to_string_lossy().replace('\\', "/")
+    short_path(exe).to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(target_os = "windows")]
+fn short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buffer` holds `buffer.len()` units.
+    let len =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 || len as usize >= buffer.len() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn short_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Why UsageBar's program must not go into a status line from where it runs
+/// now, if it must not. On macOS an app opened from Downloads runs from a
+/// random read-only copy (App Translocation) that is gone after a restart, and
+/// one opened from a disk image is gone once the image is ejected; either
+/// would leave the tool's status line pointing at a missing program.
+pub fn install_location_problem(exe: &Path) -> Option<String> {
+    let path = exe.to_string_lossy();
+    let moving_target = cfg!(target_os = "macos")
+        && (path.contains("/AppTranslocation/") || path.starts_with("/Volumes/"));
+    moving_target.then(|| {
+        "UsageBar is running from a temporary location (a download or a disk image). Move UsageBar to the Applications folder, open it from there, then click Connect.".to_owned()
+    })
 }
 
 /// Whether `command` is another, still installed UsageBar writing the same
@@ -89,12 +126,23 @@ pub fn read_settings(path: &Path) -> Result<Value, String> {
 }
 
 /// Saves a one-time copy of the user's settings, then replaces the file
-/// atomically so the tool never reads a half-written one.
+/// atomically so the tool never reads a half-written one. A settings file that
+/// is a symlink (a dotfiles checkout, say) is written through: the file it
+/// points at changes and the link stays.
 pub fn write_settings(path: &Path, settings: &Value) -> Result<(), String> {
     let backup = path.with_extension("json.usagebar-backup");
     if path.exists() && !backup.exists() {
         std::fs::copy(path, &backup).map_err(|error| error.to_string())?;
     }
+    let resolved;
+    let path = if path.is_symlink() {
+        resolved = std::fs::canonicalize(path).map_err(|error| {
+            format!("its symlink points at a file that cannot be opened ({error})")
+        })?;
+        resolved.as_path()
+    } else {
+        path
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -197,6 +245,45 @@ mod tests {
             read_snapshot(&path).unwrap(),
             json!({ "plan": "Pro", "savedAt": 9, "quota": { "a": 1, "b": 3 } })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_keeps_its_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles").join("settings.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "{\"theme\":\"dark\"}").unwrap();
+        let link = tmp.path().join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_settings(&link, &json!({ "theme": "dark", "statusLine": {} })).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(
+            read_settings(&real).unwrap(),
+            json!({ "theme": "dark", "statusLine": {} })
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("settings.json.usagebar-backup")).unwrap(),
+            "{\"theme\":\"dark\"}"
+        );
+    }
+
+    #[test]
+    fn temporary_app_locations_are_refused_on_macos() {
+        let translocated = Path::new(
+            "/private/var/folders/x/AppTranslocation/ABC/d/UsageBar.app/Contents/MacOS/usagebar",
+        );
+        let mounted = Path::new("/Volumes/UsageBar/UsageBar.app/Contents/MacOS/usagebar");
+        let installed = Path::new("/Applications/UsageBar.app/Contents/MacOS/usagebar");
+        assert_eq!(
+            install_location_problem(translocated).is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            install_location_problem(mounted).is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert!(install_location_problem(installed).is_none());
     }
 
     #[test]

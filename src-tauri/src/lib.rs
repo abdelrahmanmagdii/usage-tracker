@@ -10,6 +10,7 @@ mod demo;
 mod devin;
 mod gemini;
 mod notifications;
+mod official_cli;
 mod opencode;
 mod platform;
 mod prefs;

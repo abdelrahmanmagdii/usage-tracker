@@ -175,13 +175,11 @@ Background freshness is defended three ways: the process opts out of App Nap (ma
 
 ### Claude Code
 
-Claude Code hands its own 5-hour and weekly usage to whatever [status line command](https://code.claude.com/docs/en/statusline) you configure. Clicking **Connect** in the Claude Code section sets UsageBar as that command in `~/.claude/settings.json` (or `settings.json` in `CLAUDE_CONFIG_DIR`); a status line you already had keeps working, because UsageBar passes Claude Code's JSON through to it. UsageBar saves only the `rate_limits` numbers to its own data folder and shows them.
+Every few minutes UsageBar starts your own `claude` and asks it for plan usage over Claude Code's SDK control channel (the `get_usage` request Claude Code documents for usage meters), the way T3 Code does. It names itself to Claude Code as `usagebar`, uses your own Claude settings so the same account answers, and never starts a `.cmd` launcher on Windows (it runs the `claude.exe` behind it). While you have been away from the keyboard for 10 minutes, these checks pause; the next one runs when you are back or open the popover. No prompt is sent, so no model runs and nothing is billed; Claude Code makes its usual usage request with its own login, exactly as `/usage` does. The answer carries the 5-hour and weekly windows, per-model weekly windows such as Fable, and the plan name. Hooks, MCP servers, tools, settings files and the session transcript are all switched off for that process.
 
-UsageBar never reads, uses or renews your Claude login and sends nothing to Anthropic. The trade-off: the meter moves only while Claude Code is running, and usage from claude.ai shows up the next time Claude Code reports. Settings → **Disconnect from Claude Code** puts your old status line back (a one-time copy of the original file is kept as `settings.json.usagebar-backup`). Disconnect before uninstalling UsageBar, or Claude Code's status line will point at a missing program.
+For live updates while you work, click **Connect** in Settings (or in the Claude Code section). That sets UsageBar as Claude Code's [status line command](https://code.claude.com/docs/en/statusline) in `~/.claude/settings.json` (or `settings.json` in `CLAUDE_CONFIG_DIR`); a status line you already had keeps working, because UsageBar passes Claude Code's JSON through to it. UsageBar saves only the `rate_limits` numbers to its own data folder. Settings → **Disconnect** puts your old status line back (a one-time copy of the original file is kept as `settings.json.usagebar-backup`). Disconnect before uninstalling UsageBar, or Claude Code's status line will point at a missing program. A symlinked `settings.json` stays a symlink, and a copy of UsageBar running from Downloads or a disk image refuses to connect, since that path disappears.
 
-If no Claude Code folder exists, the Claude section stays hidden entirely.
-
-**One caveat worth knowing.** UsageBar reads the login the `claude` command-line tool keeps, and that login is refreshed only when the CLI itself runs. The Claude desktop app signs in separately and does not touch this login, so if you work entirely inside the desktop app the meter can go stale between CLI runs — it will show a `~` prefix and the age of the numbers rather than a wrong figure presented as current. Running `claude` once refreshes it. UsageBar deliberately never refreshes the token itself, because doing so could invalidate the CLI's session.
+UsageBar never reads, uses or renews your Claude login and sends nothing to Anthropic itself. If no Claude Code folder exists, the Claude section stays hidden entirely.
 
 ### Devin CLI
 
@@ -189,27 +187,23 @@ Devin has no local app-server equivalent, so the Devin meter reads the API key t
 
 If no Devin CLI login exists on the Mac, the Devin tray icon and popover section stay hidden entirely.
 
-### Off by default: Cursor, Devin and Gemini CLI
+### Off by default: Cursor and Devin
 
-These three meters can only read quota by sending the tool's own stored login to an unofficial endpoint, so they stay off until you turn them on in Settings, which says what each one sends. Gemini CLI's terms forbid it outright; Cursor's terms forbid accessing internal parts of its service; Devin's endpoint is simply undocumented. No safer source exists yet: none of the three passes quota to a status line or hook.
+These two meters can only read quota by sending the tool's own stored login to an unofficial endpoint, so they stay off until you turn them on in Settings, which says what each one sends. Cursor's terms forbid accessing internal parts of its service; Devin's endpoint is simply undocumented. No safer source exists yet: neither passes quota to a status line, hook or command.
 
 ### Antigravity
 
-The Antigravity meter asks the running Antigravity app for quota. Sign in inside that app. UsageBar does not need `agy login`.
+Like T3 Code, UsageBar never asks Google for Antigravity allowances. The app, the IDE and the `agy` CLI share one account quota, and `agy` hands that quota to its own status line each time it redraws.
 
-While the app is open, its language server already holds the Google session. UsageBar reads the 5-hour and weekly windows for Gemini models and for Claude/GPT models from that local server. The login stays on this Mac.
+UsageBar does not talk to the Antigravity app's private local server or read the access tokens it keeps for that server. Google added those tokens to keep other programs out, so a meter that reads them risks the account.
 
-While the app is closed, the `agy` CLI's own status line can feed the meter instead. Click **Connect** in the Antigravity section and UsageBar sets itself as the status line command in `~/.gemini/antigravity-cli/settings.json`; `agy` then hands it the same 5-hour and weekly quota each time it redraws. A status line you already had keeps drawing, run by UsageBar with the same JSON. UsageBar saves only the quota, the plan name and a hashed account id, never the email. Settings → **Disconnect from Antigravity CLI** puts your old status line back.
+Click **Connect** and UsageBar sets itself as the status line command in `~/.gemini/antigravity-cli/settings.json`; `agy` then hands it the same 5-hour and weekly quota each time it redraws. A status line you already had keeps drawing, run by UsageBar with the same JSON. UsageBar saves only the quota, the plan name and a hashed account id, never the email. Settings → **Disconnect from Antigravity CLI** puts your old status line back.
 
-UsageBar never reads or sends the Antigravity login and never starts Antigravity itself. With the app closed and `agy` not in use, the meter keeps its last reading. If neither the app nor the CLI is found, the Antigravity section stays hidden.
+So the meter moves while `agy` runs and keeps its last reading in between; windows read as unused once their reset time passes. UsageBar never reads or sends the Antigravity login and never starts `agy` or the app. If the `agy` CLI folder is not found, the Antigravity section stays hidden.
 
 ### Gemini CLI
 
-The Gemini CLI meter reads the OAuth session the `gemini` CLI keeps in `~/.gemini/oauth_creds.json` and asks Google's `retrieveUserQuota` endpoint for its per-model quota buckets, grouped into Pro, Flash, and other model families; each family meter mirrors its worst model and shows that model's reset time. Sign-in details — project id and plan name — come from the same `loadCodeAssist` call the CLI itself makes. Access is strictly read-only: the token is never refreshed, rewritten, or sent anywhere except `cloudcode-pa.googleapis.com`, so this app can never invalidate your Gemini CLI login.
-
-Two caveats. A `~/.gemini/settings.json` set to API-key or Vertex AI auth keeps no OAuth session at all, so the meter stays hidden. And Google no longer grants quota access to personal (free) Google accounts — a consumer sign-in gets turned away by the endpoint, so on those accounts the meter hides rather than erroring; the Antigravity provider already covers that login. If the token expires, run `gemini` once and sign in again; until then the meter keeps its last reading marked `~`.
-
-**Off by default.** Google's Gemini CLI terms forbid third-party tools from using the Gemini CLI login to reach its backend, and Google has suspended accounts for it. Gemini CLI offers no other way to read quota, so this meter stays off until you turn it on in Settings, where that risk is spelled out. Personal Google accounts now use Antigravity, which has a safe path (above).
+UsageBar no longer reads Gemini CLI quota. The only source was the CLI's stored Google login sent to Google's private Cloud Code API, which Google's terms forbid for third-party tools and which has led to suspended accounts; Google also stopped serving that login to personal, AI Pro and Ultra accounts in June 2026. The Antigravity meter (above) tracks Gemini models from Google's own app and CLI instead.
 
 Protocol assumptions were checked against TypeScript bindings generated by the locally installed Codex CLI (`codex app-server generate-ts`). The renderer intentionally uses narrow, defensive application types so new or unknown response fields do not break the app.
 
@@ -246,12 +240,12 @@ Private usage stays on this Mac. UsageBar does not read the contents of Codex cr
 
 **About stored logins.** Optional meters reuse credentials the matching CLI or app already keeps. Each implementation is one auditable file:
 
-- Claude Code — [`src-tauri/src/claude.rs`](src-tauri/src/claude.rs): reads no login. Claude Code's status line passes usage to UsageBar locally; nothing is sent anywhere.
+- Claude Code — [`src-tauri/src/claude.rs`](src-tauri/src/claude.rs) and [`src-tauri/src/official_cli.rs`](src-tauri/src/official_cli.rs): reads no login. Your own `claude` reports usage when asked (no prompt, no model run), and, once connected, its status line passes usage locally. UsageBar itself sends nothing anywhere.
 - Cursor (off by default) — [`src-tauri/src/cursor.rs`](src-tauri/src/cursor.rs): reads the local login database and sends the token only to `api2.cursor.sh`.
 - OpenCode Go — [`src-tauri/src/opencode.rs`](src-tauri/src/opencode.rs): reads `auth.json` and sends the key only to `opencode.ai`.
 - Devin CLI (off by default) — [`src-tauri/src/devin.rs`](src-tauri/src/devin.rs): reads `~/.local/share/devin/credentials.toml` and sends the key only to the API server the CLI itself uses (typically `server.codeium.com`).
-- Antigravity — [`src-tauri/src/antigravity.rs`](src-tauri/src/antigravity.rs): reads quota from the running Antigravity app on this Mac, or from what the `agy` status line passes it. No login is read and nothing is sent.
-- Gemini CLI (off by default) — [`src-tauri/src/gemini.rs`](src-tauri/src/gemini.rs): reads `~/.gemini/oauth_creds.json` and sends the token only to Google Cloud Code (`cloudcode-pa.googleapis.com`). It does not refresh that token.
+- Antigravity — [`src-tauri/src/antigravity.rs`](src-tauri/src/antigravity.rs): reads only what the `agy` status line passes it. No login or app token is read, `agy` is never started, and nothing is sent.
+- Gemini CLI — [`src-tauri/src/gemini.rs`](src-tauri/src/gemini.rs): retired. Reads no login and sends nothing.
 
 In every case the credential is **never written or rotated**, never shown in the UI, and never sent to a UsageBar server. If a session expires, the meter asks you to sign in through that tool again.
 

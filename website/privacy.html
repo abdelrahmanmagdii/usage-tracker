@@ -39,12 +39,12 @@
       <p>To draw the meters it talks to tools you already installed:</p>
       <ul>
         <li>Codex CLI over its local app server.</li>
-        <li>Claude Code from its own status line, which passes usage to UsageBar on this computer. No login is read and nothing is sent.</li>
+        <li>Claude Code from your own <code>claude</code> program, which reports usage when asked without running a model, and, if you connect it, from its status line. No login is read and UsageBar sends nothing.</li>
         <li>Cursor (off unless you turn it on): its local login database, then Cursor’s usage API.</li>
         <li>OpenCode Go’s <code>auth.json</code>, then OpenCode’s usage API.</li>
         <li>Devin (off unless you turn it on): Devin CLI’s <code>~/.local/share/devin/credentials.toml</code> or, if you pick it in Settings, Devin Desktop’s local sign-in record, then Cognition’s usage API.</li>
-        <li>Antigravity from the running Antigravity app on this computer, or from the <code>agy</code> CLI’s status line. No login is read and nothing is sent.</li>
-        <li>Gemini CLI (off unless you turn it on): <code>~/.gemini/oauth_creds.json</code>, then Google’s quota endpoint.</li>
+        <li>Antigravity from what your own <code>agy</code> program passes to its status line. No login or app token is read and UsageBar sends nothing.</li>
+        <li>Gemini CLI: not read any more. Use Antigravity for Gemini models.</li>
       </ul>
       <p>In Settings you can point a tool at another independently signed-in folder. UsageBar saves only that folder’s path and a name you choose, reads the tool’s own login file there, and never copies or changes a login.</p>
       <p>Those companies process that traffic under their own policies. I don’t get a copy.</p>

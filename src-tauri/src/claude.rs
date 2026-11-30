@@ -1,14 +1,19 @@
 //! Claude Code usage provider.
 //!
-//! Claude Code hands its own 5-hour and weekly usage (`rate_limits`) to the
-//! status line command configured in its `settings.json`. Connecting adds
-//! UsageBar's executable there (`usagebar --claude-statusline <profile>`); that
-//! process saves the numbers to a local file this meter reads. An existing
-//! status line keeps working: UsageBar passes Claude Code's JSON through to it.
+//! Two sources, both Claude Code itself:
+//!
+//! - Every few minutes UsageBar starts the user's own `claude` and asks it for
+//!   plan usage on its SDK control channel (`get_usage`), the way an Agent SDK
+//!   host does. No prompt is sent, so no model runs; Claude Code makes its own
+//!   usual usage request with its own login. This also gives the plan name and
+//!   the per-model weekly windows.
+//! - Optionally, Connect adds UsageBar to Claude Code's status line
+//!   (`usagebar --claude-statusline <profile>`), which hands over the 5-hour
+//!   and weekly numbers live while Claude Code runs. An existing status line
+//!   keeps working: UsageBar passes Claude Code's JSON through to it.
 //!
 //! UsageBar never reads, uses or renews Claude Code's login, and sends nothing
-//! to Anthropic. The trade-off is that the meter only moves while Claude Code
-//! is running.
+//! to Anthropic itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +24,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::accounts::{self, AccountContext, ActiveSource, Source};
 use crate::codex::process::ConnectionState;
+use crate::official_cli::ClaudeUsage;
 use crate::provider::{now_unix_seconds, parse_reset_timestamp, window_snapshot};
 use crate::statusline::{
     modified_millis, read_settings, read_snapshot, statusline_command, statusline_entry,
@@ -32,6 +38,15 @@ pub const STATUSLINE_FLAG: &str = "--claude-statusline";
 /// Passes Claude Code's JSON through to the user's own status line command.
 const TEE_FLAG: &str = "--tee";
 const TOOL: &str = "claude";
+/// Spacing between background usage checks: the same cadence the meter has
+/// always polled at. Failures back off up to `PROBE_MAX_SECS`.
+const PROBE_EVERY_SECS: u64 = crate::registry::MIN_RETRY_SECS;
+const PROBE_MAX_SECS: u64 = 60 * 60;
+/// A Retry or Connect click may check again this soon.
+const PROBE_USER_MIN_SECS: u64 = 30;
+/// While the status line reports live, a check this recent is enough for the
+/// plan name and the per-model windows it does not carry.
+const PROBE_WHILE_LIVE_SECS: u64 = 15 * 60;
 
 /// Claude reports the same shape as every other optional provider. The name
 /// stays because commands and the demo fixtures refer to it.
@@ -45,6 +60,23 @@ pub struct ClaudeManager {
     /// Modification times of the saved usage and settings.json at the last
     /// check, so a new status line write refreshes the meter within a tick.
     stamp: Arc<Mutex<Option<String>>>,
+    probe: Arc<Mutex<ProbeState>>,
+}
+
+/// The last usage reported by the user's own `claude`, per profile.
+#[derive(Default)]
+struct ProbeState {
+    profile: String,
+    last_attempt: u64,
+    failures: u32,
+    last: Option<ProbeReading>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProbeReading {
+    at: u64,
+    usage: ClaudeUsage,
 }
 
 impl ClaudeManager {
@@ -54,6 +86,7 @@ impl ClaudeManager {
             state: Arc::new(RwLock::new(crate::demo::initial_claude())),
             refresh_lock: Arc::new(Mutex::new(())),
             stamp: Arc::new(Mutex::new(None)),
+            probe: Arc::new(Mutex::new(ProbeState::default())),
         }
     }
 
@@ -127,64 +160,65 @@ impl ClaudeManager {
             return Ok(self.snapshot().await);
         };
         let settings = dir.join("settings.json");
-        let ours = match std::env::current_exe() {
-            Ok(exe) => our_command(&exe, &source.id),
-            Err(error) => {
-                let message = format!("UsageBar could not locate its own program: {error}");
-                self.set_connection(ConnectionState::Error, Some(message.clone()))
-                    .await;
-                return Err(message);
-            }
-        };
-        let linked = match sync_statusline(&settings, &ours, connect) {
-            Ok(linked) => linked,
-            Err(error) => {
-                let message = format!(
-                    "UsageBar could not update {}: {error}. To connect by hand, add \"statusLine\": {{\"type\": \"command\", \"command\": {}}} to that file.",
-                    settings.display(),
-                    Value::from(ours)
-                );
-                self.set_connection(ConnectionState::Disconnected, Some(message.clone()))
-                    .await;
-                return Err(message);
-            }
-        };
-        if !linked {
-            self.set_connection(
-                ConnectionState::Disconnected,
-                Some(format!(
-                    "Click Connect to let Claude Code pass its usage to UsageBar. This adds UsageBar to Claude Code's status line in {}; any status line you already have keeps working.",
-                    settings.display()
-                )),
-            )
-            .await;
-            return Ok(self.snapshot().await);
-        }
+        let linked = link_statusline(&settings, &source.id, connect);
 
-        let saved = crate::statusline::snapshot_path(TOOL, &source.id)
-            .and_then(|path| read_snapshot(&path));
-        let Some(saved) = saved else {
-            self.set_connection(
-                ConnectionState::NotAuthenticated,
-                Some("Connected. Send a message in Claude Code and the meter fills in. Claude Code reports usage for Pro, Max and Ultra plans.".into()),
-            )
-            .await;
-            return Ok(self.snapshot().await);
-        };
         let now = now_unix_seconds();
-        let rate_limits = normalize_statusline(saved.get("quota").unwrap_or(&Value::Null), now);
+        let statusline = crate::statusline::snapshot_path(TOOL, &source.id)
+            .and_then(|path| read_snapshot(&path))
+            .and_then(|saved| {
+                let at = saved.get("savedAt").and_then(Value::as_u64)?;
+                Some((at, saved.get("quota").cloned().unwrap_or(Value::Null)))
+            });
+        let probe = self
+            .check_usage(&source, &dir, now, connect, statusline.as_ref().map(|(at, _)| *at))
+            .await;
+
+        let Some((rate_limits, updated_at)) = combine(probe.as_ref(), statusline.as_ref(), now)
+        else {
+            let probe_error = self.probe.lock().await.last_error.clone();
+            let (connection, message) = match &linked {
+                Err(error) => (
+                    ConnectionState::Disconnected,
+                    format!("UsageBar could not update {}: {error}", settings.display()),
+                ),
+                Ok(true) => (
+                    ConnectionState::NotAuthenticated,
+                    "Connected. Send a message in Claude Code and the meter fills in. Claude Code reports usage for Pro, Max and Ultra plans.".to_owned(),
+                ),
+                Ok(false) => (
+                    ConnectionState::Disconnected,
+                    format!(
+                        "{}Click Connect to let Claude Code pass its usage to UsageBar through its status line in {}; any status line you already have keeps working.",
+                        probe_error.map(|error| format!("{error}. ")).unwrap_or_default(),
+                        settings.display()
+                    ),
+                ),
+            };
+            self.set_connection(connection, Some(message.clone())).await;
+            return match linked {
+                Err(_) if connect => Err(message),
+                _ => Ok(self.snapshot().await),
+            };
+        };
+
         let context = AccountContext {
             scope_id: Some(accounts::scope_id("claude", &source.id, "statusline")),
             source_label: source.label.clone(),
-            masked_identity: None,
+            // Claude Code names the signed-in account when asked for usage;
+            // only a masked form is kept, as for Antigravity.
+            masked_identity: probe
+                .as_ref()
+                .and_then(|reading| reading.usage.email.as_deref())
+                .and_then(accounts::mask_email),
         };
+        let plan = probe.as_ref().and_then(|reading| reading.usage.plan.clone());
         {
             let mut state = self.state.write().await;
             state.connection = ConnectionState::Connected;
             state.diagnostic = None;
-            state.account = Some(context.apply(json!({ "type": "statusline" })));
+            state.account = Some(context.apply(json!({ "type": "oauth", "planType": plan })));
             state.rate_limits = Some(rate_limits.clone());
-            state.updated_at = saved.get("savedAt").and_then(Value::as_u64).or(Some(now));
+            state.updated_at = Some(updated_at);
         }
         if let Some(alerts) = self.app.try_state::<crate::alerts::UsageAlerts>() {
             alerts
@@ -192,7 +226,66 @@ impl ClaudeManager {
                 .await;
         }
         self.emit_state().await;
-        Ok(self.snapshot().await)
+        match linked {
+            // The meter works, but the Connect click itself did not: say why.
+            Err(error) if connect => Err(format!(
+                "UsageBar could not update {}: {error}",
+                settings.display()
+            )),
+            _ => Ok(self.snapshot().await),
+        }
+    }
+
+    /// Asks the user's own `claude` for usage when a check is due, and returns
+    /// the newest reading this profile has.
+    async fn check_usage(
+        &self,
+        source: &ActiveSource,
+        dir: &Path,
+        now: u64,
+        user: bool,
+        statusline_at: Option<u64>,
+    ) -> Option<ProbeReading> {
+        let mut probe = self.probe.lock().await;
+        if probe.profile != source.id {
+            *probe = ProbeState {
+                profile: source.id.clone(),
+                ..ProbeState::default()
+            };
+        }
+        // Nobody is looking: wait until they are back (the next tick after
+        // that checks), or until they open the popover or click Retry.
+        if !probe_due(&probe, now, user, statusline_at) || (!user && crate::platform::user_away()) {
+            return probe.last.clone();
+        }
+        probe.last_attempt = now;
+        let result = match crate::official_cli::find("claude") {
+            None => Err("Claude Code's `claude` command was not found".to_owned()),
+            Some(exe) => {
+                // A pinned profile folder is its own config root; the default
+                // one is left to Claude Code, whose Keychain entry depends on it.
+                let config = matches!(source.source, Source::ClaudeFile(_)).then_some(dir);
+                match crate::statusline::app_data_dir() {
+                    Some(work) => {
+                        crate::official_cli::claude_usage(&exe, config, &work.join("claude-probe"))
+                            .await
+                    }
+                    None => Err("UsageBar's data folder is unavailable".to_owned()),
+                }
+            }
+        };
+        match result {
+            Ok(usage) => {
+                probe.failures = 0;
+                probe.last_error = None;
+                probe.last = Some(ProbeReading { at: now, usage });
+            }
+            Err(error) => {
+                probe.failures = probe.failures.saturating_add(1);
+                probe.last_error = Some(error);
+            }
+        }
+        probe.last.clone()
     }
 
     async fn set_connection(&self, connection: ConnectionState, diagnostic: Option<String>) {
@@ -249,11 +342,10 @@ fn claude_config_dir() -> Option<PathBuf> {
     Some(crate::platform::home_dir()?.join(".claude"))
 }
 
-/// `<exe> --claude-statusline <profile>`, written so Git Bash, sh and zsh all
-/// run it. Forward slashes keep Git Bash from eating Windows backslashes.
-// shortcut: a quoted path is a string, not a command, in PowerShell (used by
-// Claude Code on Windows only when Git Bash is missing); upgrade to a
-// space-free short path if that combination shows up.
+/// `<exe> --claude-statusline <profile>`, written so Git Bash, sh, zsh and
+/// PowerShell all run it: Windows paths use their space-free short form, and a
+/// path that still has spaces (short names turned off) is quoted for the
+/// shells that accept it.
 fn our_command(exe: &Path, profile: &str) -> String {
     let path = crate::statusline::command_path(exe);
     let path = if path.contains(' ') {
@@ -282,6 +374,30 @@ fn previous_command(command: &str) -> Option<&str> {
 
 fn is_ours(command: &str) -> bool {
     command.contains(&format!(" {STATUSLINE_FLAG} "))
+}
+
+/// Keeps UsageBar's status line entry pointing at this program (`install`
+/// also adds one). Returns whether UsageBar is the status line afterwards.
+fn link_statusline(settings: &Path, profile: &str, install: bool) -> Result<bool, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("UsageBar could not locate its own program: {error}"))?;
+    let ours = our_command(&exe, profile);
+    if let Some(problem) = crate::statusline::install_location_problem(&exe) {
+        // Never write a path that is about to disappear. An entry that is
+        // already there stays as it is.
+        let current = read_settings(settings)?;
+        return match statusline_command(&current) {
+            Some(command) if is_ours(command) => Ok(true),
+            _ if install => Err(problem),
+            _ => Ok(false),
+        };
+    }
+    sync_statusline(settings, &ours, install).map_err(|error| {
+        format!(
+            "{error}. To connect by hand, add \"statusLine\": {{\"type\": \"command\", \"command\": {}}} to that file",
+            Value::from(ours)
+        )
+    })
 }
 
 /// Whether UsageBar is Claude Code's status line after this call. An entry of
@@ -375,14 +491,100 @@ fn status_text(value: &Value) -> String {
     parts.join(" · ")
 }
 
-/// Reshapes the saved `rate_limits` into the `rateLimitsByLimitId` structure
-/// the Codex App Server emits, so the tray and the renderer reuse one
-/// pipeline. A window whose reset time has passed reads as unused.
+/// Whether a usage check is due: the steady cadence (backing off after
+/// failures), sooner on a click, and rarer while the status line reports live.
+fn probe_due(probe: &ProbeState, now: u64, user: bool, statusline_at: Option<u64>) -> bool {
+    let spacing = if user {
+        PROBE_USER_MIN_SECS
+    } else if probe.failures == 0 {
+        PROBE_EVERY_SECS
+    } else {
+        PROBE_EVERY_SECS
+            .saturating_mul(1 << probe.failures.min(4))
+            .min(PROBE_MAX_SECS)
+    };
+    if probe.last_attempt != 0 && now.saturating_sub(probe.last_attempt) < spacing {
+        return false;
+    }
+    let live = statusline_at
+        .is_some_and(|at| now.saturating_sub(at) < crate::registry::STALE_AFTER_SECS);
+    let recent = probe
+        .last
+        .as_ref()
+        .is_some_and(|reading| now.saturating_sub(reading.at) < PROBE_WHILE_LIVE_SECS);
+    user || !(live && recent)
+}
+
+/// The meter's windows from the newest of both sources, and when they were
+/// read. The checked reading carries every window; a newer status line report
+/// replaces its 5-hour and weekly numbers.
+fn combine(
+    probe: Option<&ProbeReading>,
+    statusline: Option<&(u64, Value)>,
+    now: u64,
+) -> Option<(Value, u64)> {
+    let checked = probe.map(|reading| (normalize_usage(&reading.usage.rate_limits), reading.at));
+    let live = statusline.map(|(at, quota)| (normalize_statusline(quota, now), *at));
+    let (mut limits, updated_at) = match (checked, live) {
+        (Some((mut checked, checked_at)), Some((live, live_at))) if live_at > checked_at => {
+            if let (Some(into), Some(from)) = (
+                checked
+                    .get_mut("rateLimitsByLimitId")
+                    .and_then(Value::as_object_mut),
+                live.get("rateLimitsByLimitId").and_then(Value::as_object),
+            ) {
+                into.extend(from.clone());
+            }
+            (checked, live_at)
+        }
+        (Some(checked), _) => checked,
+        (None, Some(live)) => live,
+        (None, None) => return None,
+    };
+    clear_passed_resets(&mut limits, now);
+    Some((limits, updated_at))
+}
+
+/// A window whose reset time has passed reads as unused until the next report.
+fn clear_passed_resets(limits: &mut Value, now: u64) {
+    let Some(by_id) = limits
+        .get_mut("rateLimitsByLimitId")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for entry in by_id.values_mut() {
+        let mut reset = false;
+        for kind in ["primary", "secondary"] {
+            let Some(window) = entry.get_mut(kind).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if window
+                .get("resetsAt")
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at <= now as f64)
+            {
+                window.insert("usedPercent".into(), json!(0.0));
+                window.remove("resetsAt");
+                reset = true;
+            }
+        }
+        if reset {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("rateLimitReachedType");
+            }
+        }
+    }
+}
+
+/// Reshapes the status line's `rate_limits` into the `rateLimitsByLimitId`
+/// structure the Codex App Server emits, with the same window ids as a usage
+/// check, so the tray's saved window choice and the alerts follow either one.
 fn normalize_statusline(limits: &Value, now: u64) -> Value {
     let mut by_id = Map::new();
-    for (key, id, kind, minutes) in [
-        ("five_hour", "five-hour", "primary", 300.0),
-        ("seven_day", "seven-day", "secondary", 10_080.0),
+    for (key, id, kind, minutes, name) in [
+        ("five_hour", "session", "primary", 300.0, None),
+        ("seven_day", "weekly-all", "secondary", 10_080.0, Some("All models")),
     ] {
         let Some(window) = limits.get(key) else {
             continue;
@@ -397,6 +599,9 @@ fn normalize_statusline(limits: &Value, now: u64) -> Value {
         };
         let mut snapshot = Map::new();
         snapshot.insert("limitId".into(), Value::from(id));
+        if let Some(name) = name {
+            snapshot.insert("limitName".into(), Value::from(name));
+        }
         if used >= 100.0 {
             snapshot.insert("rateLimitReachedType".into(), Value::from("limit_reached"));
         }
@@ -406,7 +611,148 @@ fn normalize_statusline(limits: &Value, now: u64) -> Value {
     json!({ "rateLimitsByLimitId": Value::Object(by_id) })
 }
 
-/// Opening the popover re-reads the saved usage, which costs one local read.
+/// Reshapes Claude Code's usage report (the `rate_limits` of `get_usage`, the
+/// same payload as Claude's usage endpoint) into the `rateLimitsByLimitId`
+/// structure the Codex App Server emits, so the tray and the renderer reuse
+/// one pipeline.
+fn normalize_usage(raw: &Value) -> Value {
+    let mut by_id = Map::new();
+    // The `limits` entries and the legacy `five_hour`/`seven_day` objects
+    // describe the same windows, and either side can report `resets_at: null`
+    // on its own. Carrying the legacy timestamp across avoids showing "reset
+    // time unavailable" when the other half of the payload knows the answer.
+    let session_fallback = parse_reset_timestamp(raw.pointer("/five_hour/resets_at"));
+    let weekly_fallback = parse_reset_timestamp(raw.pointer("/seven_day/resets_at"));
+    if let Some(limits) = raw.get("limits").and_then(Value::as_array) {
+        for limit in limits {
+            let Some(entry) = normalize_limit_entry(limit, session_fallback, weekly_fallback)
+            else {
+                continue;
+            };
+            by_id.insert(entry.0, entry.1);
+        }
+    }
+    if by_id.is_empty() {
+        for (key, id, kind, duration, name) in [
+            ("five_hour", "session", "primary", 300.0, None),
+            ("seven_day", "weekly-all", "secondary", 10_080.0, Some("All models")),
+        ] {
+            let Some(window) = raw.get(key) else { continue };
+            let Some(used) = window.get("utilization").and_then(Value::as_f64) else {
+                continue;
+            };
+            let mut snapshot = Map::new();
+            snapshot.insert("limitId".into(), Value::from(id));
+            if let Some(name) = name {
+                snapshot.insert("limitName".into(), Value::from(name));
+            }
+            snapshot.insert(
+                kind.into(),
+                window_snapshot(
+                    used,
+                    Some(duration),
+                    parse_reset_timestamp(window.get("resets_at")),
+                ),
+            );
+            by_id.insert(id.into(), Value::Object(snapshot));
+        }
+    }
+    json!({ "rateLimitsByLimitId": Value::Object(by_id) })
+}
+
+fn normalize_limit_entry(
+    limit: &Value,
+    session_fallback: Option<f64>,
+    weekly_fallback: Option<f64>,
+) -> Option<(String, Value)> {
+    let used = limit
+        .get("percent")
+        .and_then(Value::as_f64)
+        .or_else(|| limit.get("utilization").and_then(Value::as_f64))?;
+    let kind = limit.get("kind").and_then(Value::as_str).unwrap_or("limit");
+    let group = limit.get("group").and_then(Value::as_str).unwrap_or(kind);
+    let scope_name = limit
+        .pointer("/scope/model/display_name")
+        .or_else(|| limit.pointer("/scope/surface/display_name"))
+        .and_then(Value::as_str);
+
+    let duration = if group == "session" || kind == "session" {
+        Some(300.0)
+    } else if group.contains("weekly") || kind.contains("weekly") {
+        Some(10_080.0)
+    } else if group.contains("daily") || kind.contains("daily") {
+        Some(1_440.0)
+    } else {
+        None
+    };
+    let window_kind = if duration == Some(300.0) {
+        "primary"
+    } else {
+        "secondary"
+    };
+
+    let mut id = kind.replace('_', "-");
+    if let Some(name) = scope_name {
+        id = format!("{id}-{}", name.to_lowercase().replace(' ', "-"));
+    }
+    // Scoped windows show the scope itself as the tile heading ("Fable"), so
+    // the sub-line describes the window instead of repeating the model name.
+    let limit_name = if scope_name.is_some() {
+        duration.map(|duration| match duration {
+            10_080.0 => "Weekly limit".to_owned(),
+            1_440.0 => "Daily limit".to_owned(),
+            _ => "Model limit".to_owned(),
+        })
+    } else {
+        (kind == "weekly_all").then(|| "All models".to_owned())
+    };
+
+    // "critical" means nearly out, not out: only an explicitly exceeded
+    // severity (or a full window) counts as reached, so a 92% window is not
+    // mislabeled "Limit reached".
+    let severity = limit.get("severity").and_then(Value::as_str);
+    let reached = used >= 100.0
+        || severity.is_some_and(|severity| {
+            matches!(severity, "exceeded" | "reached" | "exhausted" | "blocked")
+        });
+
+    let mut snapshot = Map::new();
+    snapshot.insert("limitId".into(), Value::from(id.clone()));
+    if let Some(name) = scope_name {
+        snapshot.insert("windowLabel".into(), Value::from(name));
+    }
+    if let Some(name) = limit_name {
+        snapshot.insert("limitName".into(), Value::from(name));
+    }
+    if reached {
+        snapshot.insert(
+            "rateLimitReachedType".into(),
+            Value::from(severity.unwrap_or("limit_reached")),
+        );
+    }
+    let resets_at = parse_reset_timestamp(limit.get("resets_at")).or(if duration == Some(300.0) {
+        session_fallback
+    } else if duration == Some(10_080.0) {
+        weekly_fallback
+    } else {
+        None
+    });
+    let mut window = window_snapshot(used, duration, resets_at);
+    if let Some(name) = scope_name {
+        // Model-scoped windows are marked so the tray can treat them as
+        // optional, and labeled so the menu-bar picker and tooltip can name
+        // which window the number belongs to.
+        if let Value::Object(map) = &mut window {
+            map.insert("excludeFromTray".into(), Value::Bool(true));
+            map.insert("windowLabel".into(), Value::from(name));
+        }
+    }
+    snapshot.insert(window_kind.into(), window);
+    Some((id, Value::Object(snapshot)))
+}
+
+/// Opening the popover re-reads the saved usage, and asks Claude Code again
+/// only when a check is due.
 pub fn refresh_on_open(app: &AppHandle) {
     let Some(manager) = app
         .try_state::<ClaudeManager>()
@@ -521,13 +867,174 @@ mod tests {
             "seven_day": { "used_percentage": 100.0, "resets_at": 9_000 }
         });
         let limits = normalize_statusline(&quota, 2_000);
-        let five = &limits["rateLimitsByLimitId"]["five-hour"];
+        let five = &limits["rateLimitsByLimitId"]["session"];
         assert_eq!(five["primary"]["usedPercent"], 0.0);
         assert!(five["primary"].get("resetsAt").is_none());
-        let week = &limits["rateLimitsByLimitId"]["seven-day"];
+        let week = &limits["rateLimitsByLimitId"]["weekly-all"];
         assert_eq!(week["secondary"]["usedPercent"], 100.0);
         assert_eq!(week["secondary"]["windowDurationMins"], 10_080.0);
         assert_eq!(week["rateLimitReachedType"], "limit_reached");
+        assert_eq!(week["limitName"], "All models");
+    }
+
+    /// The `get_usage` answer from Claude Code 2.1.321, trimmed.
+    fn checked_usage() -> Value {
+        json!({
+            "five_hour": { "utilization": 17, "resets_at": "2026-11-30T23:20:00.163808+00:00" },
+            "seven_day": { "utilization": 24, "resets_at": "2026-12-05T16:00:00.163839+00:00" },
+            "seven_day_opus": null,
+            "limits": [
+                { "kind": "session", "group": "session", "percent": 17, "severity": "normal",
+                  "resets_at": "2026-11-30T23:20:00.163808+00:00", "scope": null, "is_active": false },
+                { "kind": "weekly_all", "group": "weekly", "percent": 24, "severity": "normal",
+                  "resets_at": "2026-12-05T16:00:00.163839+00:00", "scope": null, "is_active": false },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 25, "severity": "normal",
+                  "resets_at": "2026-12-05T16:00:00.164100+00:00",
+                  "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
+                  "is_active": true }
+            ]
+        })
+    }
+
+    fn reading(at: u64) -> ProbeReading {
+        ProbeReading {
+            at,
+            usage: ClaudeUsage {
+                rate_limits: checked_usage(),
+                plan: Some("pro".into()),
+                email: Some("a@b.c".into()),
+            },
+        }
+    }
+
+    const NOV_18: u64 = 1_795_000_000; // 2026-11-18, before every reset above
+
+    #[test]
+    fn a_usage_check_keeps_the_window_ids_the_tray_remembers() {
+        let normalized = normalize_usage(&checked_usage());
+        let by_id = normalized["rateLimitsByLimitId"].as_object().unwrap();
+        assert_eq!(
+            by_id.keys().collect::<Vec<_>>(),
+            ["session", "weekly-all", "weekly-scoped-fable"]
+        );
+        assert_eq!(by_id["session"]["primary"]["usedPercent"], 17.0);
+        assert_eq!(by_id["weekly-scoped-fable"]["windowLabel"], "Fable");
+        assert_eq!(
+            by_id["weekly-scoped-fable"]["secondary"]["excludeFromTray"],
+            true
+        );
+
+        // The same ids come from the status line, so either source updates
+        // the window the user picked for the menu bar.
+        let live = normalize_statusline(
+            &json!({ "five_hour": { "used_percentage": 20.0 }, "seven_day": { "used_percentage": 30.0 } }),
+            NOV_18,
+        );
+        let live_ids: Vec<_> = live["rateLimitsByLimitId"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(live_ids, ["session", "weekly-all"]);
+    }
+
+    #[test]
+    fn severity_marks_reached_limits_but_critical_is_not_reached() {
+        let payload = json!({ "limits": [
+            { "kind": "session", "group": "session", "percent": 100, "severity": "exceeded", "resets_at": null },
+            { "kind": "weekly_scoped", "group": "weekly", "percent": 92, "severity": "critical",
+              "resets_at": null, "scope": { "model": { "display_name": "Fable" } } }
+        ] });
+        let normalized = normalize_usage(&payload);
+        assert_eq!(
+            normalized.pointer("/rateLimitsByLimitId/session/rateLimitReachedType"),
+            Some(&json!("exceeded"))
+        );
+        assert_eq!(
+            normalized.pointer("/rateLimitsByLimitId/weekly-scoped-fable/rateLimitReachedType"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_null_window_reset_falls_back_to_the_legacy_timestamp() {
+        let payload = json!({
+            "five_hour": { "utilization": 8.0, "resets_at": "2026-08-16T07:59:59.515922+00:00" },
+            "seven_day": { "utilization": 57.0, "resets_at": "2026-08-16T22:59:59.515938+00:00" },
+            "limits": [
+                { "kind": "session", "group": "session", "percent": 8, "resets_at": null },
+                { "kind": "weekly_all", "group": "weekly", "percent": 57, "resets_at": null }
+            ]
+        });
+        let normalized = normalize_usage(&payload);
+        assert_eq!(
+            normalized.pointer("/rateLimitsByLimitId/session/primary/resetsAt"),
+            Some(&json!(1_786_867_199.0))
+        );
+        assert_eq!(
+            normalized.pointer("/rateLimitsByLimitId/weekly-all/secondary/resetsAt"),
+            Some(&json!(1_786_921_199.0))
+        );
+    }
+
+    #[test]
+    fn a_newer_status_line_report_overrides_only_its_own_windows() {
+        let live = (
+            NOV_18 + 60,
+            json!({ "five_hour": { "used_percentage": 40.0 }, "seven_day": { "used_percentage": 30.0 } }),
+        );
+        let (limits, at) = combine(Some(&reading(NOV_18)), Some(&live), NOV_18 + 90).unwrap();
+        assert_eq!(at, NOV_18 + 60);
+        let by_id = limits["rateLimitsByLimitId"].as_object().unwrap();
+        assert_eq!(by_id["session"]["primary"]["usedPercent"], 40.0);
+        assert_eq!(by_id["weekly-all"]["secondary"]["usedPercent"], 30.0);
+        assert_eq!(by_id["weekly-scoped-fable"]["secondary"]["usedPercent"], 25.0);
+
+        // An older status line report loses to a newer check.
+        let stale = (NOV_18 - 60, live.1.clone());
+        let (limits, at) = combine(Some(&reading(NOV_18)), Some(&stale), NOV_18 + 90).unwrap();
+        assert_eq!(at, NOV_18);
+        assert_eq!(
+            limits["rateLimitsByLimitId"]["session"]["primary"]["usedPercent"],
+            17.0
+        );
+
+        assert!(combine(None, None, NOV_18).is_none());
+    }
+
+    #[test]
+    fn a_checked_window_past_its_reset_reads_as_unused() {
+        let after_session_reset = 1_796_090_000; // 2026-12-01 01:53 UTC, past the 5-hour reset
+        let (limits, _) = combine(Some(&reading(NOV_18)), None, after_session_reset).unwrap();
+        let session = &limits["rateLimitsByLimitId"]["session"];
+        assert_eq!(session["primary"]["usedPercent"], 0.0);
+        assert!(session["primary"].get("resetsAt").is_none());
+        assert_eq!(
+            limits["rateLimitsByLimitId"]["weekly-all"]["secondary"]["usedPercent"],
+            24.0
+        );
+    }
+
+    #[test]
+    fn usage_checks_keep_the_old_polling_pace() {
+        let mut probe = ProbeState::default();
+        // The first refresh checks.
+        assert!(probe_due(&probe, NOV_18, false, None));
+        probe.last_attempt = NOV_18;
+        probe.last = Some(reading(NOV_18));
+        assert!(!probe_due(&probe, NOV_18 + 60, false, None));
+        assert!(probe_due(&probe, NOV_18 + PROBE_EVERY_SECS, false, None));
+        // A click may check again sooner, but not on every click.
+        assert!(!probe_due(&probe, NOV_18 + 10, true, None));
+        assert!(probe_due(&probe, NOV_18 + PROBE_USER_MIN_SECS, true, None));
+        // While the status line reports live, a recent check is enough.
+        let live = Some(NOV_18 + PROBE_EVERY_SECS - 5);
+        assert!(!probe_due(&probe, NOV_18 + PROBE_EVERY_SECS, false, live));
+        // Failures back off, up to an hour.
+        probe.failures = 10;
+        assert!(!probe_due(&probe, NOV_18 + 30 * 60, false, None));
+        assert!(probe_due(&probe, NOV_18 + PROBE_MAX_SECS, false, None));
     }
 
     #[test]

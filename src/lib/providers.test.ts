@@ -117,16 +117,18 @@ describe("onboardingStatus", () => {
   });
 
   it("says what it reads once connected, else the diagnostic or the sign-in step", () => {
-    const gemini = providerById("gemini");
-    expect(onboardingStatus(gemini, { connection: "connected" })).toEqual({
+    const cursor = providerById("cursor");
+    expect(onboardingStatus(cursor, { connection: "connected" })).toEqual({
       connected: true,
-      detail: "Reading the login kept by the gemini CLI",
+      detail: "Reading the login kept by the Cursor app",
       action: "Retry",
     });
-    expect(onboardingStatus(gemini, { connection: "error", diagnostic: "Quota API returned 403" })?.detail).toBe(
+    expect(onboardingStatus(cursor, { connection: "error", diagnostic: "Quota API returned 403" })?.detail).toBe(
       "Quota API returned 403",
     );
-    expect(onboardingStatus(gemini, { connection: "not_authenticated" })?.detail).toBe("Run `gemini` and sign in");
+    expect(onboardingStatus(cursor, { connection: "not_authenticated" })?.detail).toBe(
+      "Sign in through the Cursor app",
+    );
     expect(onboardingStatus(providerById("claude"), { connection: "disconnected" })?.action).toBe("Connect");
   });
 });

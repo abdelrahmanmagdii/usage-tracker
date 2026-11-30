@@ -154,11 +154,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Antigravity",
     accent: "antigravity",
     icon: Sparkle,
-    setup: "Open the Antigravity app, or click Connect so the agy CLI's status line passes its quota to UsageBar.",
-    signedOutHint: "the agy CLI has not reported quota yet. Run agy, or open the Antigravity app.",
+    setup: "Install Google's agy CLI, then click Connect so its status line passes its quota to UsageBar while agy runs.",
+    signedOutHint: "the agy CLI has not reported quota yet. Click Connect, then run agy.",
     onboarding: {
-      connected: "Reading the running Antigravity app, or the agy status line",
-      signIn: "Open the Antigravity app, or click Connect for the agy status line",
+      connected: "Updated by the agy CLI's status line while it runs",
+      signIn: "Click Connect, then run agy",
     },
   },
   {
@@ -168,13 +168,13 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     // Antigravity already wears the Sparkle, and two identical glyphs in one
     // popover read as one tool. The gem nods at the name instead.
     icon: Gem,
-    setup: "Run gemini once and sign in with a paid/Workspace Google account (personal accounts no longer get quota access).",
-    signedOutHint: "run `gemini` and sign in with a paid/Workspace Google account. Personal accounts no longer get quota access.",
+    setup: "UsageBar no longer reads Gemini CLI quota. Turn on Antigravity to track Gemini models.",
+    signedOutHint: "UsageBar no longer reads Gemini CLI quota. Turn on Antigravity to track Gemini models.",
     optInWarning:
-      "Off by default. Turning it on sends your Gemini CLI login to Google's quota service, which Google's terms forbid for third-party tools and can get the account suspended.",
+      "No longer reads quota: the only source is your Gemini CLI login sent to a private Google API, which Google forbids for third-party tools. Use Antigravity to track Gemini models.",
     onboarding: {
-      connected: "Reading the login kept by the gemini CLI",
-      signIn: "Run `gemini` and sign in",
+      connected: "Gemini CLI quota is no longer read; use Antigravity",
+      signIn: "Turn on Antigravity to track Gemini models",
     },
   },
 ];

@@ -38,7 +38,6 @@ pub enum Source {
     DevinDesktop(PathBuf),
     /// A Claude config folder, named by the credentials file inside it.
     ClaudeFile(PathBuf),
-    AntigravityApp,
     /// A folder holding the provider's own credential file.
     Directory(PathBuf),
     /// The saved choice cannot be used. Providers must not read anything.
@@ -227,14 +226,8 @@ fn load_catalog(path: &Path) -> Catalog {
 /// Built-in choices for a provider, default first.
 fn builtin_ids(provider: &str) -> Vec<&'static str> {
     let mut ids = vec![DEFAULT_ID];
-    match provider {
-        "antigravity" => ids.push("antigravity-app"),
-        "devin" => {
-            if cfg!(any(target_os = "macos", target_os = "windows")) {
-                ids.push("devin-desktop");
-            }
-        }
-        _ => {}
+    if provider == "devin" && cfg!(any(target_os = "macos", target_os = "windows")) {
+        ids.push("devin-desktop");
     }
     ids
 }
@@ -244,7 +237,7 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
     if matches!(
         (provider, id),
         ("claude", "claude-keychain" | "claude-file")
-            | ("antigravity", "antigravity-keychain" | "antigravity-file")
+            | ("antigravity", "antigravity-keychain" | "antigravity-file" | "antigravity-app")
     ) {
         return builtin(provider, DEFAULT_ID);
     }
@@ -254,12 +247,9 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
     let (label, source) = match (provider, id) {
         ("claude", DEFAULT_ID) => ("Default Claude Code folder", Source::Default),
         ("antigravity", DEFAULT_ID) => (
-            "Automatic (running app, then agy status line)",
+            "Automatic (agy status line)",
             Source::Default,
         ),
-        ("antigravity", "antigravity-app") => {
-            ("Running Antigravity app only", Source::AntigravityApp)
-        }
         ("devin", DEFAULT_ID) => ("Devin CLI (default)", Source::Default),
         ("devin", "devin-desktop") => (
             "Devin Desktop",
