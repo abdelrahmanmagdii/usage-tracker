@@ -48,6 +48,15 @@ const PROBE_USER_MIN_SECS: u64 = 30;
 /// plan name and the per-model windows it does not carry.
 const PROBE_WHILE_LIVE_SECS: u64 = 15 * 60;
 
+/// Shown when no `claude` program is installed. The VS Code (or other editor)
+/// extension carries a private copy that UsageBar leaves alone, so people who
+/// use Claude only there are pointed at the command line version, which
+/// shares their account.
+#[cfg(target_os = "windows")]
+const NOT_FOUND_MESSAGE: &str = "Claude Code's `claude` command was not found. If you use Claude only in VS Code or another editor, also install the command line version: run `irm https://claude.ai/install.ps1 | iex` in PowerShell, then `claude` once to sign in, and click Retry. It shares your account, so the meter covers all your Claude use";
+#[cfg(not(target_os = "windows"))]
+const NOT_FOUND_MESSAGE: &str = "Claude Code's `claude` command was not found. If you use Claude only in VS Code or another editor, also install the command line version: run `curl -fsSL https://claude.ai/install.sh | bash` in Terminal, then `claude` once to sign in, and click Retry. It shares your account, so the meter covers all your Claude use";
+
 /// Claude reports the same shape as every other optional provider. The name
 /// stays because commands and the demo fixtures refer to it.
 pub type ClaudeState = crate::provider::ProviderState;
@@ -187,6 +196,12 @@ impl ClaudeManager {
                     ConnectionState::Disconnected,
                     format!("UsageBar could not update {}: {error}", settings.display()),
                 ),
+                // Only the command line runs status lines, so without it
+                // Connect could never fill the meter: say what is missing.
+                Ok(_) if probe_error.as_deref() == Some(NOT_FOUND_MESSAGE) => (
+                    ConnectionState::Disconnected,
+                    format!("{NOT_FOUND_MESSAGE}."),
+                ),
                 Ok(true) => (
                     ConnectionState::NotAuthenticated,
                     "Connected. Send a message in Claude Code and the meter fills in. Claude Code reports usage for Pro, Max and Ultra plans.".to_owned(),
@@ -268,7 +283,7 @@ impl ClaudeManager {
         }
         probe.last_attempt = now;
         let result = match crate::official_cli::find("claude") {
-            None => Err("Claude Code's `claude` command was not found".to_owned()),
+            None => Err(NOT_FOUND_MESSAGE.to_owned()),
             Some(exe) => {
                 // A pinned profile folder is its own config root; the default
                 // one is left to Claude Code, whose Keychain entry depends on it.
