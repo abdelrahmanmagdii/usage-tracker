@@ -1,6 +1,14 @@
 {
-  "updatedAt": "2026-11-26T15:20:15.919Z",
+  "updatedAt": "2026-12-01T16:42:36.223Z",
   "events": [
+    {
+      "id": "tibo-bsky-3n3lltmonqx2b",
+      "announcedAt": "2026-12-01T06:13:50.000Z",
+      "occursAt": "2026-12-02T00:00:00.000Z",
+      "source": "tibo",
+      "text": "Global reset tomorrow around 4pm PST. We're so back",
+      "sourceUrl": "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/3n3lltmonqx2b"
+    },
     {
       "id": "tibo-bsky-3n375r2gkfo2j",
       "announcedAt": "2026-11-26T07:26:16.000Z",
