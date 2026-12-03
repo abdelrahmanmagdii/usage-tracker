@@ -1,6 +1,13 @@
 {
-  "updatedAt": "2026-12-01T16:42:36.223Z",
+  "updatedAt": "2026-12-03T16:36:44.945Z",
   "events": [
+    {
+      "id": "tibo-bsky-3n3qs653h7w23",
+      "announcedAt": "2026-12-03T07:47:17.000Z",
+      "source": "tibo",
+      "text": "My dot just confirmed that the reset is done",
+      "sourceUrl": "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/3n3qs653h7w23"
+    },
     {
       "id": "tibo-bsky-3n3lltmonqx2b",
       "announcedAt": "2026-12-01T06:13:50.000Z",
