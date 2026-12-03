@@ -109,13 +109,8 @@ fn toggle_main_window(app: &AppHandle) {
 fn quit_from_menu(app: &AppHandle) {
     let handle = app.clone();
     let manager = app.state::<CodexManager>().inner().clone();
-    let antigravity = app
-        .state::<crate::antigravity::AntigravityManager>()
-        .inner()
-        .clone();
     tauri::async_runtime::spawn(async move {
         manager.shutdown().await;
-        antigravity.shutdown().await;
         handle.exit(0);
     });
 }
@@ -1351,12 +1346,15 @@ mod tests {
         let missing = reading(ConnectionState::CliNotFound);
         let codex = view_from_reading(Provider::Codex, &prefs, 1_000, &missing, false);
         assert!(codex.present);
-        let cursor = view_from_reading(Provider::Cursor, &prefs, 1_000, &missing, false);
-        assert!(!cursor.present);
-        assert!(!cursor.seg.present);
+        let opencode = view_from_reading(Provider::OpenCode, &prefs, 1_000, &missing, false);
+        assert!(!opencode.present);
+        assert!(!opencode.seg.present);
         let found = reading(ConnectionState::Connected);
+        let opencode = view_from_reading(Provider::OpenCode, &prefs, 1_000, &found, false);
+        assert!(opencode.present && opencode.seg.present);
+        // Cursor is off until turned on, so even a reading leaves it off.
         let cursor = view_from_reading(Provider::Cursor, &prefs, 1_000, &found, false);
-        assert!(cursor.present && cursor.seg.present);
+        assert!(!cursor.present && !cursor.seg.present);
         // A tool the user hid stays off the menu bar whatever its state.
         let mut hidden = crate::prefs::AppPrefs::default();
         hidden.set_visible(Provider::Codex.key(), false);

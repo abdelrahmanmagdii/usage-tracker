@@ -188,9 +188,6 @@ pub const MIN_RETRY_SECS: u64 = 4 * 60;
 pub const FIRST_RETRY_SECS: u64 = 30;
 /// How often most watchdogs wake to compare `updated_at` with the wall clock.
 pub const DEFAULT_TICK_SECS: u64 = 30;
-/// After a fresh local launch whose refresh did not land, the next try comes
-/// this soon: the new server is usually still starting, not broken.
-pub const LOCAL_LAUNCH_RETRY_SECS: u64 = 5;
 
 /// How long to wait before the next attempt: healthy meters keep the steady
 /// cadence, while a run of failures backs off from `FIRST_RETRY_SECS` up to the
@@ -226,17 +223,10 @@ pub fn should_refresh(
 pub enum Trigger {
     /// Nothing beyond the staleness schedule.
     None,
-    /// The meter has likely moved (Claude Code was used since the last
-    /// reading). Refresh now, with ordinary failure bookkeeping.
-    Due,
-    /// The stored login was rewritten (a token rotation or fresh sign-in), so
-    /// earlier failures say nothing about the next attempt: refresh now from a
-    /// clean slate.
+    /// The provider's source was rewritten (a token rotation, a fresh sign-in,
+    /// or new usage saved by Claude Code's status line), so earlier failures
+    /// say nothing about the next attempt: refresh now from a clean slate.
     LoginChanged,
-    /// A new local server launched (Antigravity on Windows). A refresh that
-    /// does not land is retried after `LOCAL_LAUNCH_RETRY_SECS` instead of
-    /// backing off, because the server is usually still starting up.
-    LocalLaunch,
 }
 
 /// The watchdog's bookkeeping, kept free of I/O so the timing is testable.
@@ -273,23 +263,18 @@ impl Schedule {
         match trigger {
             Trigger::None if !self.due(now, updated_at) => return false,
             Trigger::LoginChanged => self.consecutive_failures = 0,
-            Trigger::None | Trigger::Due | Trigger::LocalLaunch => {}
+            Trigger::None => {}
         }
         self.last_attempt = now;
         true
     }
 
-    /// Records how the attempt begun at `now` went. Success is measured by
-    /// `updated_at` moving rather than by the returned `Result`: providers
-    /// report "signed out" as an `Ok` state, and that still leaves the meter
-    /// frozen.
-    pub fn finish(&mut self, now: u64, landed: bool, trigger: Trigger) {
+    /// Records how the attempt went. Success is measured by `updated_at`
+    /// moving rather than by the returned `Result`: providers report "signed
+    /// out" as an `Ok` state, and that still leaves the meter frozen.
+    pub fn finish(&mut self, landed: bool) {
         if landed {
             self.consecutive_failures = 0;
-        } else if trigger == Trigger::LocalLaunch {
-            self.consecutive_failures = 1;
-            self.last_attempt =
-                now.saturating_sub(retry_after_secs(1).saturating_sub(LOCAL_LAUNCH_RETRY_SECS));
         } else {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         }
@@ -395,41 +380,25 @@ impl Meter for ClaudeManager {
         Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
     }
 
-    /// A shorter tick than the other providers: each one checks whether
-    /// Claude Code rewrote its login and whether it has been used since the
-    /// last reading. Claude has no push channel like Codex's App Server, so
-    /// without the second check the meter trailed `/usage` by up to five
-    /// minutes during a busy session.
+    /// A short tick: Claude Code's status line writes new usage to a local
+    /// file, and each tick checks only that file's modification time.
     fn tick_secs(&self) -> u64 {
         10
     }
 
     fn trigger(
         &self,
-        now: u64,
-        updated_at: Option<u64>,
-        schedule: Schedule,
-        due: bool,
+        _now: u64,
+        _updated_at: Option<u64>,
+        _schedule: Schedule,
+        _due: bool,
     ) -> BoxFuture<'_, Trigger> {
         Box::pin(async move {
-            // Checked on every tick, due or not: each call also records the
-            // stamp the next one compares against.
-            if self.login_changed().await {
-                return Trigger::LoginChanged;
+            if self.source_changed().await {
+                Trigger::LoginChanged
+            } else {
+                Trigger::None
             }
-            if !due
-                && self
-                    .active_refresh_due(
-                        now,
-                        updated_at,
-                        schedule.last_attempt,
-                        schedule.consecutive_failures,
-                    )
-                    .await
-            {
-                return Trigger::Due;
-            }
-            Trigger::None
         })
     }
 }
@@ -457,16 +426,6 @@ impl Meter for AntigravityManager {
         Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
     }
 
-    /// Windows also watches for a fresh Antigravity launch log, which needs a
-    /// short tick; elsewhere that check is always false.
-    fn tick_secs(&self) -> u64 {
-        if cfg!(target_os = "windows") {
-            LOCAL_LAUNCH_RETRY_SECS
-        } else {
-            DEFAULT_TICK_SECS
-        }
-    }
-
     fn trigger(
         &self,
         _now: u64,
@@ -475,8 +434,9 @@ impl Meter for AntigravityManager {
         _due: bool,
     ) -> BoxFuture<'_, Trigger> {
         Box::pin(async move {
-            if self.should_poll_local_launch().await {
-                Trigger::LocalLaunch
+            // Checked first: each call also records the stamp the next compares against.
+            if self.statusline_changed().await {
+                Trigger::LoginChanged
             } else {
                 Trigger::None
             }
@@ -596,7 +556,7 @@ fn spawn_watchdog(meter: Arc<dyn Meter>) {
             }
             meter.background_refresh().await;
             let after = meter.reading().await.updated_at;
-            schedule.finish(now, after != before, trigger);
+            schedule.finish(after != before);
         }
     });
 }
@@ -669,11 +629,11 @@ mod tests {
     fn landing_resets_the_backoff_and_misses_extend_it() {
         let now = 1_000_000;
         let mut schedule = Schedule::starting_at(now);
-        schedule.finish(now, false, Trigger::None);
+        schedule.finish(false);
         assert_eq!(schedule.consecutive_failures, 2);
-        schedule.finish(now, false, Trigger::Due);
+        schedule.finish(false);
         assert_eq!(schedule.consecutive_failures, 3);
-        schedule.finish(now, true, Trigger::None);
+        schedule.finish(true);
         assert_eq!(schedule.consecutive_failures, 0);
         // Fresh data is left alone until it ages out.
         assert!(!schedule.begin(now + 60, Some(now), Trigger::None));
@@ -692,44 +652,8 @@ mod tests {
         assert_eq!(schedule.consecutive_failures, 0);
         // A miss after the rewrite counts as the first failure, so the next
         // try comes on the short spacing rather than the old backoff.
-        schedule.finish(now, false, Trigger::LoginChanged);
+        schedule.finish(false);
         assert_eq!(schedule.consecutive_failures, 1);
-    }
-
-    #[test]
-    fn activity_refreshes_fresh_data_with_ordinary_bookkeeping() {
-        let now = 1_000_000;
-        let mut schedule = Schedule {
-            last_attempt: now - 20,
-            consecutive_failures: 2,
-        };
-        assert!(schedule.begin(now, Some(now - 30), Trigger::Due));
-        assert_eq!(schedule.last_attempt, now);
-        assert_eq!(schedule.consecutive_failures, 2);
-        schedule.finish(now, false, Trigger::Due);
-        assert_eq!(schedule.consecutive_failures, 3);
-    }
-
-    #[test]
-    fn a_local_launch_that_did_not_land_is_retried_after_a_few_seconds() {
-        let now = 1_000_000;
-        let mut schedule = Schedule {
-            last_attempt: now - 1,
-            consecutive_failures: 4,
-        };
-        assert!(schedule.begin(now, Some(now - 1), Trigger::LocalLaunch));
-        schedule.finish(now, false, Trigger::LocalLaunch);
-        // Back on the first retry spacing, with the clock wound back so the
-        // next attempt is due `LOCAL_LAUNCH_RETRY_SECS` from now rather than
-        // after the full backoff.
-        assert_eq!(schedule.consecutive_failures, 1);
-        assert!(!schedule.due(now + LOCAL_LAUNCH_RETRY_SECS - 1, None));
-        assert!(schedule.due(now + LOCAL_LAUNCH_RETRY_SECS, None));
-        // A launch whose refresh landed is simply healthy.
-        let mut landed = Schedule::starting_at(now);
-        landed.finish(now, true, Trigger::LocalLaunch);
-        assert_eq!(landed.consecutive_failures, 0);
-        assert_eq!(landed.last_attempt, now);
     }
 
     #[test]

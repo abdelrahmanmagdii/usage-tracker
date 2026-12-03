@@ -142,9 +142,24 @@ impl Default for AppPrefs {
     }
 }
 
+/// Off until turned on in Settings: these meters can only read quota by sending
+/// the tool's own stored login to an unofficial endpoint, which the vendor's
+/// terms forbid (Gemini CLI) or may forbid (Cursor, Devin).
+const OPT_IN: [&str; 3] = [PROVIDER_GEMINI, PROVIDER_CURSOR, PROVIDER_DEVIN];
+
+fn default_pref(id: &str) -> ProviderPref {
+    ProviderPref {
+        visible: !OPT_IN.contains(&id),
+        ..ProviderPref::default()
+    }
+}
+
 impl AppPrefs {
     pub fn provider(&self, id: &str) -> ProviderPref {
-        self.providers.get(id).cloned().unwrap_or_default()
+        self.providers
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| default_pref(id))
     }
 
     pub fn is_visible(&self, id: &str) -> bool {
@@ -179,7 +194,7 @@ impl AppPrefs {
         if self
             .providers
             .get(id)
-            .is_some_and(|pref| *pref == ProviderPref::default())
+            .is_some_and(|pref| *pref == default_pref(id))
         {
             self.providers.remove(id);
         }
@@ -292,7 +307,8 @@ mod tests {
         assert!(!prefs.dense_layout);
         assert!(prefs.is_visible(PROVIDER_CODEX));
         assert!(prefs.is_visible(PROVIDER_CLAUDE));
-        assert!(prefs.is_visible(PROVIDER_CURSOR));
+        assert!(prefs.is_visible(PROVIDER_OPENCODE));
+        assert!(!prefs.is_visible(PROVIDER_CURSOR));
         assert_eq!(prefs.tray_window(PROVIDER_CODEX), TRAY_WINDOW_AUTO);
         assert!(!prefs.onboarding_complete);
     }
@@ -322,15 +338,30 @@ mod tests {
     #[test]
     fn hiding_a_provider_round_trips() {
         let mut prefs = AppPrefs::default();
-        prefs.set_visible(PROVIDER_CURSOR, false);
-        assert!(!prefs.is_visible(PROVIDER_CURSOR));
+        prefs.set_visible(PROVIDER_OPENCODE, false);
+        assert!(!prefs.is_visible(PROVIDER_OPENCODE));
         assert!(prefs.is_visible(PROVIDER_CODEX));
         let encoded = serde_json::to_string(&prefs).unwrap();
-        assert!(encoded.contains("cursor"));
+        assert!(encoded.contains("opencode"));
         assert!(!encoded.contains("codex"));
         let reloaded: AppPrefs = serde_json::from_str(&encoded).unwrap();
-        assert!(!reloaded.is_visible(PROVIDER_CURSOR));
-        assert!(reloaded.is_visible(PROVIDER_OPENCODE));
+        assert!(!reloaded.is_visible(PROVIDER_OPENCODE));
+        assert!(reloaded.is_visible(PROVIDER_CLAUDE));
+    }
+
+    #[test]
+    fn opt_in_tools_stay_off_until_turned_on() {
+        let mut prefs = AppPrefs::default();
+        assert!(!prefs.is_visible(PROVIDER_CURSOR));
+        assert!(!prefs.is_visible(PROVIDER_DEVIN));
+        assert!(!prefs.is_visible(PROVIDER_GEMINI));
+        prefs.set_visible(PROVIDER_GEMINI, true);
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        assert!(encoded.contains("gemini"));
+        let mut reloaded: AppPrefs = serde_json::from_str(&encoded).unwrap();
+        assert!(reloaded.is_visible(PROVIDER_GEMINI));
+        reloaded.set_visible(PROVIDER_GEMINI, false);
+        assert!(!serde_json::to_string(&reloaded).unwrap().contains("gemini"));
     }
 
     #[test]

@@ -465,6 +465,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .layout-option.selected small { color: color-mix(in srgb, var(--accent-deep) 70%, var(--text-tertiary)); }
 .layout-option svg { position: absolute; top: 9px; right: 9px; }
 .setting-hint { margin: 8px 2px 0; color: var(--text-tertiary); font-size: 9.5px; line-height: 1.4; }
+.setting-actions { display: flex; gap: 6px; margin-top: 8px; }
+.setting-actions .secondary-button { flex: 1 1 0; min-width: 0; }
 .threshold-editor { display: flex; gap: 6px; margin: 1px 0 6px; }
 .threshold-field { flex: 1; display: flex; align-items: center; gap: 6px; padding: 7px 11px; border: 1px solid var(--hairline); border-radius: 11px; background: var(--control); }
 .threshold-field:hover { background: var(--control-hover); }

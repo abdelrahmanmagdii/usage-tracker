@@ -6,6 +6,7 @@ import { AccountChip } from "./AccountChip";
 import { useNow } from "../hooks/useNow";
 import { isRecord } from "../lib/rateLimits";
 import { describeAge, isLiveReading } from "../lib/time";
+import { retryLabel } from "../lib/providers";
 import type { CodexBackendState } from "../types/codex";
 
 function planLabel(account: unknown): string | null {
@@ -98,7 +99,7 @@ export function ProviderSection({
         <div className="provider-note glass-tile" role="status">
           <p>{unavailableNote(label, signedOutHint, state, buckets.length > 0, now)}</p>
           <button className="secondary-button" onClick={() => void refresh()}>
-            Retry
+            {retryLabel(state)}
           </button>
         </div>
       ) : null}

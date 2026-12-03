@@ -44,7 +44,8 @@ const prefs: AppPrefs = {
   denseLayout: false,
   combinedTray: true,
   onboardingComplete: true,
-  providers: {},
+  // Gemini is off until turned on; these tests cover a user who did.
+  providers: { gemini: { visible: true } },
 };
 
 function reading(usedPercent: number, resetInSecs = 3_600): CodexBackendState {
@@ -140,7 +141,7 @@ describe("App", () => {
   });
 
   it("refreshes only the tools that are shown", async () => {
-    ipc.states.get_app_prefs = { ...prefs, providers: { claude: { visible: false } } };
+    ipc.states.get_app_prefs = { ...prefs, providers: { claude: { visible: false }, gemini: { visible: true } } };
     await renderApp();
     ipc.invoke.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Refresh usage data" }));

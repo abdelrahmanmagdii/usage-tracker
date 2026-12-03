@@ -10,15 +10,23 @@ mod demo;
 mod devin;
 mod gemini;
 mod notifications;
+mod official_cli;
 mod opencode;
 mod platform;
 mod prefs;
 mod provider;
 mod registry;
+mod statusline;
 mod tray;
 mod updates;
 
 use tauri::{Manager, WindowEvent};
+
+/// Runs as a tool's status line command (Claude Code, Antigravity CLI) when
+/// the arguments ask for it; `None` means start the app.
+pub fn statusline_main(args: &[String]) -> Option<i32> {
+    statusline::main(args)
+}
 
 /// Opts the process out of App Nap. Without this, macOS throttles the process
 /// timers as soon as the popover hides, which froze both the 1-second tray
@@ -273,6 +281,8 @@ pub fn run() {
             commands::refresh_codex,
             commands::get_claude_state,
             commands::refresh_claude,
+            commands::disconnect_claude_statusline,
+            commands::disconnect_antigravity_statusline,
             commands::get_cursor_state,
             commands::refresh_cursor,
             commands::get_opencode_state,

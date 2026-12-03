@@ -4819,7 +4819,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",
- "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -4833,6 +4832,7 @@ dependencies = [
  "tokio",
  "which",
  "window-vibrancy 0.6.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
