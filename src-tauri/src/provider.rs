@@ -10,20 +10,6 @@ use tokio::time::Duration;
 
 use crate::codex::process::ConnectionState;
 
-/// A Security.framework status that means this Mac has no usable login.
-///
-/// `-25300` is `errSecItemNotFound`.
-/// `-128` is `errSecUserCanceled`. A background poll disables the keychain
-/// sheet, and macOS reports that disabled sheet as a cancel.
-/// `-25308` is `errSecInteractionNotAllowed`.
-///
-/// Only the macOS keychain paths call this (Claude and Antigravity); tests
-/// still compile it everywhere so they run on every platform's CI.
-#[cfg(any(target_os = "macos", test))]
-pub fn keychain_login_absent(code: i32) -> bool {
-    matches!(code, -25300 | -128 | -25308)
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderState {
@@ -149,6 +135,38 @@ pub fn finite_f64(value: Option<&Value>) -> Option<f64> {
     .filter(|number: &f64| number.is_finite())
 }
 
+/// A window whose reset time has passed reads as unused until the next report.
+pub fn clear_passed_resets(limits: &mut Value, now: u64) {
+    let Some(by_id) = limits
+        .get_mut("rateLimitsByLimitId")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for entry in by_id.values_mut() {
+        let mut reset = false;
+        for kind in ["primary", "secondary"] {
+            let Some(window) = entry.get_mut(kind).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if window
+                .get("resetsAt")
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at <= now as f64)
+            {
+                window.insert("usedPercent".into(), json!(0.0));
+                window.remove("resetsAt");
+                reset = true;
+            }
+        }
+        if reset {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("rateLimitReachedType");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,16 +179,6 @@ mod tests {
         assert!(!keep_last_meter(ConnectionState::Connected, false));
         assert!(keep_last_meter(ConnectionState::Connected, true));
         assert!(keep_last_meter(ConnectionState::Error, true));
-    }
-
-    #[test]
-    fn only_missing_or_unreachable_keychain_items_count_as_signed_out() {
-        assert!(keychain_login_absent(-25300));
-        assert!(keychain_login_absent(-128));
-        assert!(keychain_login_absent(-25308));
-        // errSecAuthFailed and success are not "no login".
-        assert!(!keychain_login_absent(-25293));
-        assert!(!keychain_login_absent(0));
     }
 
     #[test]

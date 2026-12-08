@@ -23,6 +23,7 @@ type ProviderStatus = {
   label: string;
   connected: boolean;
   detail: string;
+  action: string;
   onRetry: () => void;
 };
 
@@ -86,7 +87,7 @@ function StepProviders({ providers }: { providers: ProviderStatus[] }) {
               <Check size={16} aria-hidden="true" />
             ) : (
               <button className="secondary-button" onClick={provider.onRetry}>
-                Retry
+                {provider.action}
               </button>
             )}
           </div>
@@ -95,9 +96,9 @@ function StepProviders({ providers }: { providers: ProviderStatus[] }) {
       <div className="onboard-note">
         <KeyRound size={14} aria-hidden="true" />
         <p>
-          Claude Code comes from the login the <code>claude</code> CLI already
-          keeps on this {deviceName}. UsageBar only reads it, and only sends it to
-          Anthropic’s own usage endpoint — never to us.
+          Claude Code reports its own usage to UsageBar through its status
+          line, so UsageBar never touches your Claude login and sends nothing
+          to Anthropic. Connect adds one line to Claude Code’s settings.
         </p>
       </div>
     </>

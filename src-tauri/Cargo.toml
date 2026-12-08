@@ -34,12 +34,14 @@ rfd = { version = "0.17", default-features = false }
 [target."cfg(not(target_os = \"macos\"))".dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+[target."cfg(target_os = \"windows\")".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [target."cfg(target_os = \"macos\")".dependencies]
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSScreen", "NSWindow", "NSApplication", "NSResponder", "NSButton", "NSControl", "NSView"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 rusqlite = { version = "0.32", default-features = false }
-security-framework = "3"
 window-vibrancy = "0.6"
 
 [dev-dependencies]

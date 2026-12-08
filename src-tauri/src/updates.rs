@@ -263,10 +263,6 @@ fn install_staged(app: &AppHandle) {
             // If the installer cannot start, keep the watchdog available.
             codex.stop_child().await;
         }
-        if let Some(antigravity) = handle.try_state::<crate::antigravity::AntigravityManager>() {
-            let antigravity = antigravity.inner().clone();
-            antigravity.shutdown().await;
-        }
         // A successful install exits the process from inside `install`.
         let outcome = tokio::task::spawn_blocking(move || {
             let result = update.install(&bytes);

@@ -105,12 +105,12 @@ Launch at Login may be unavailable in the App Store sandbox; the app is fully us
 5. EXTERNAL SERVICES
 UsageBar does not operate a backend. Quota is never sent to the developer.
 - Codex: local `codex app-server --stdio` on this Mac.
-- Claude Code: existing OAuth token to https://api.anthropic.com/api/oauth/usage
-- Cursor: local login database to https://api2.cursor.sh
+- Claude Code: none. The user's own claude program reports usage when asked, and its status line can pass usage to UsageBar locally.
+- Cursor (off by default): local login database to https://api2.cursor.sh
 - OpenCode Go: local auth.json to https://opencode.ai/zen/go/v1/usage
-- Devin CLI: local credentials.toml to the CLI's API server (typically https://server.codeium.com)
-- Antigravity: quota from the running Antigravity app on this Mac. If the app is closed, a still-valid OAuth token goes only to https://daily-cloudcode-pa.googleapis.com. UsageBar does not refresh that token.
-- Gemini CLI: OAuth token from ~/.gemini/oauth_creds.json only to https://cloudcode-pa.googleapis.com. UsageBar does not refresh that token.
+- Devin CLI (off by default): local credentials.toml to the CLI's API server (typically https://server.codeium.com)
+- Antigravity: none. The user's own agy program reports quota when asked (`agy usage --json`, no conversation), and its status line can pass quota to UsageBar locally.
+- Gemini CLI: none. The meter is retired and reads nothing.
 - Tibo Watch (optional reset radar): public JSON at https://raw.githubusercontent.com/abdelrahmanmagdii/usage-tracker/main/data/resets.json, plus public Bluesky posts via https://public.api.bsky.app
 No payment processor. No UsageBar authentication. HTTPS only; ITSAppUsesNonExemptEncryption is false.
 
@@ -139,8 +139,8 @@ Apple lists each path as a repeated key. Build **0.1.0 (4)** dropped `/usr/bin/s
 The remaining temporary exceptions are required for a menu-bar developer tool that displays quota from CLIs and IDEs the user already installed. All are read-only. UsageBar does not write, delete, or execute user documents.
 
 home-relative-path.read-only:
-- ~/.claude/ — fallback Claude Code credentials file if Keychain has no item. Keychain itself uses Security.framework (no /usr/bin/security).
-- ~/.gemini/ — Gemini CLI oauth_creds.json, and the fallback Antigravity OAuth token file if Keychain has no item.
+- ~/.claude/ — whether Claude Code is set up, and its settings.json status line. Connecting writes settings.json, which this read-only exception does not allow, so the sandboxed build shows the line to add by hand.
+- ~/.gemini/ — Gemini CLI oauth_creds.json (when turned on), and whether the Antigravity CLI is set up. Connecting writes its settings.json, which this read-only exception does not allow, so the sandboxed build shows the line to add by hand.
 - ~/.local/share/opencode/ — OpenCode Go auth.json so the OpenCode meter can call OpenCode’s own usage API.
 - ~/.local/share/devin/ — Devin CLI credentials.toml so the Devin meter can call Cognition’s usage API.
 - ~/Library/Application Support/Cursor/ — Cursor’s state.vscdb. The token is read in-process with SQLite (no /usr/bin/sqlite3).

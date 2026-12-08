@@ -429,7 +429,7 @@ describe("SettingsModal accounts", () => {
 });
 
 describe("Onboarding notifications", () => {
-  const providers = [{ label: "Codex", connected: true, detail: "Connected", onRetry: () => undefined }];
+  const providers = [{ label: "Codex", connected: true, detail: "Connected", action: "Retry", onRetry: () => undefined }];
 
   async function resetsStep() {
     render(<Onboarding providers={providers} onClose={() => undefined} />);
@@ -454,7 +454,7 @@ describe("Onboarding notifications", () => {
 });
 
 describe("Onboarding", () => {
-  const providers = [{ label: "Codex", connected: true, detail: "Connected", onRetry: () => undefined }];
+  const providers = [{ label: "Codex", connected: true, detail: "Connected", action: "Retry", onRetry: () => undefined }];
 
   it("is a modal dialog that starts on the primary action and reports progress", () => {
     render(<Onboarding providers={providers} onClose={() => undefined} />);

@@ -25,6 +25,51 @@ import { deviceName, isWindows, notificationSettings, trayName } from "../lib/pl
 import { useDialogFocus } from "./useDialogFocus";
 import { AccountSettings } from "./AccountSettings";
 
+/** Optional live updates: Connect puts UsageBar in a tool's status line, and
+ * Disconnect puts back the status line the user had before. */
+function StatusLineSetting({
+  tool,
+  connectCommand,
+  disconnectCommand,
+}: {
+  tool: string;
+  connectCommand: string;
+  disconnectCommand: string;
+}) {
+  const [note, setNote] = useState<string | null>(null);
+  const run = (command: string, done: string, failed: string) => {
+    if (!inTauri()) return;
+    void invoke(command).then(
+      () => setNote(done),
+      (reason) => setNote(typeof reason === "string" && reason ? reason : failed),
+    );
+  };
+  return (
+    <div className="setting-group">
+      <span className="setting-label">{tool} status line</span>
+      <p className="setting-hint">
+        {tool} can update the meter live through its status line while you use it. Any status
+        line you already have keeps working, and Disconnect puts it back.
+      </p>
+      <div className="setting-actions">
+        <button
+          className="secondary-button"
+          onClick={() => run(connectCommand, `Connected to ${tool}'s status line.`, "Could not connect.")}
+        >
+          Connect
+        </button>
+        <button
+          className="secondary-button"
+          onClick={() => run(disconnectCommand, `Disconnected from ${tool}'s status line.`, "Could not disconnect.")}
+        >
+          Disconnect
+        </button>
+      </div>
+      {note ? <p className="setting-hint" role="status">{note}</p> : null}
+    </div>
+  );
+}
+
 type TrayWindow = {
   id: string;
   label: string;
@@ -393,7 +438,7 @@ export function SettingsModal({
                 ? found
                   ? `Shown in the popover and ${trayName}.`
                   : `On — looking for a login on this ${deviceName}.`
-                : "Hidden. Turn on to track this tool.";
+                : tool.optInWarning ?? "Hidden. Turn on to track this tool.";
               return (
                 <Toggle
                   key={tool.id}
@@ -407,6 +452,21 @@ export function SettingsModal({
           </div>
 
           <AccountSettings />
+
+          {isVisible(prefs, "claude") ? (
+            <StatusLineSetting
+              tool="Claude Code"
+              connectCommand="refresh_claude"
+              disconnectCommand="disconnect_claude_statusline"
+            />
+          ) : null}
+          {isVisible(prefs, "antigravity") ? (
+            <StatusLineSetting
+              tool="Antigravity CLI"
+              connectCommand="refresh_antigravity"
+              disconnectCommand="disconnect_antigravity_statusline"
+            />
+          ) : null}
 
           {PROVIDER_CATALOG.map((tool) =>
             isVisible(prefs, tool.id) ? (

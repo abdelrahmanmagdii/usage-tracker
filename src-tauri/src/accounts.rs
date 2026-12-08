@@ -36,22 +36,12 @@ pub enum Source {
     Default,
     /// Devin Desktop user-data root (holds `User/globalStorage/state.vscdb`).
     DevinDesktop(PathBuf),
-    ClaudeKeychain,
-    /// The exact Claude credentials file.
+    /// A Claude config folder, named by the credentials file inside it.
     ClaudeFile(PathBuf),
-    AntigravityApp,
-    AntigravityKeychain,
     /// A folder holding the provider's own credential file.
     Directory(PathBuf),
     /// The saved choice cannot be used. Providers must not read anything.
     Unavailable,
-}
-
-impl Source {
-    /// Only the Automatic choice may start a vendor CLI in the background.
-    pub fn uses_default_cli(&self) -> bool {
-        matches!(self, Self::Default)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,63 +223,33 @@ fn load_catalog(path: &Path) -> Catalog {
     }
 }
 
-fn home() -> Option<PathBuf> {
-    crate::platform::home_dir()
-}
-
 /// Built-in choices for a provider, default first.
 fn builtin_ids(provider: &str) -> Vec<&'static str> {
     let mut ids = vec![DEFAULT_ID];
-    match provider {
-        "claude" => {
-            if cfg!(target_os = "macos") {
-                ids.push("claude-keychain");
-            }
-            ids.push("claude-file");
-        }
-        "antigravity" => {
-            ids.push("antigravity-app");
-            if cfg!(target_os = "macos") {
-                ids.push("antigravity-keychain");
-            }
-            ids.push("antigravity-file");
-        }
-        "devin" => {
-            if cfg!(any(target_os = "macos", target_os = "windows")) {
-                ids.push("devin-desktop");
-            }
-        }
-        _ => {}
+    if provider == "devin" && cfg!(any(target_os = "macos", target_os = "windows")) {
+        ids.push("devin-desktop");
     }
     ids
 }
 
 fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
+    // Retired login choices: a saved one now reads the default folder.
+    if matches!(
+        (provider, id),
+        ("claude", "claude-keychain" | "claude-file")
+            | (
+                "antigravity",
+                "antigravity-keychain" | "antigravity-file" | "antigravity-app"
+            )
+    ) {
+        return builtin(provider, DEFAULT_ID);
+    }
     if !builtin_ids(provider).contains(&id) {
         return None;
     }
     let (label, source) = match (provider, id) {
-        ("claude", DEFAULT_ID) => ("Automatic (Keychain or CLI file)", Source::Default),
-        ("claude", "claude-keychain") => ("macOS Keychain only", Source::ClaudeKeychain),
-        ("claude", "claude-file") => (
-            "Claude CLI file only",
-            crate::claude::default_credentials_file()
-                .map(Source::ClaudeFile)
-                .unwrap_or(Source::Unavailable),
-        ),
-        ("antigravity", DEFAULT_ID) => ("Automatic (running app or stored login)", Source::Default),
-        ("antigravity", "antigravity-app") => {
-            ("Running Antigravity app only", Source::AntigravityApp)
-        }
-        ("antigravity", "antigravity-keychain") => {
-            ("macOS Keychain only", Source::AntigravityKeychain)
-        }
-        ("antigravity", "antigravity-file") => (
-            "Antigravity CLI file only",
-            home()
-                .map(|home| Source::Directory(home.join(".gemini/antigravity-cli")))
-                .unwrap_or(Source::Unavailable),
-        ),
+        ("claude", DEFAULT_ID) => ("Default Claude Code folder", Source::Default),
+        ("antigravity", DEFAULT_ID) => ("Automatic (agy status line)", Source::Default),
         ("devin", DEFAULT_ID) => ("Devin CLI (default)", Source::Default),
         ("devin", "devin-desktop") => (
             "Devin Desktop",
@@ -328,12 +288,12 @@ pub fn marker_path(root: &Path, relative: &str) -> PathBuf {
 pub fn folder_hint(provider: &str) -> &'static str {
     match provider {
         "codex" => "An existing Codex home folder that holds auth.json for a separately signed-in account. Nothing is copied.",
-        "claude" => "A Claude config folder that holds .credentials.json and projects/. Keychain logins are not read from a folder.",
+        "claude" => "A Claude config folder (CLAUDE_CONFIG_DIR) that holds .credentials.json. Connect adds UsageBar to that folder's settings.json status line; the login itself is never read.",
         "cursor" => "A Cursor user-data folder that holds User/globalStorage/state.vscdb.",
         "opencode" => "An OpenCode data folder that holds auth.json with an OpenCode Go key.",
         "devin" => "A Devin CLI folder that holds credentials.toml, or a Devin Desktop user-data folder that holds User/globalStorage/state.vscdb.",
         "gemini" => "A Gemini CLI folder that holds oauth_creds.json (and optionally settings.json).",
-        "antigravity" => "An Antigravity CLI folder that holds antigravity-oauth-token.",
+        "antigravity" => "An Antigravity CLI folder that holds antigravity-oauth-token. Connect adds UsageBar to that folder's settings.json status line; the login itself is never read.",
         _ => "",
     }
 }
@@ -963,10 +923,6 @@ async fn restart_usagebar(app: &AppHandle) {
         let codex = codex.inner().clone();
         codex.shutdown().await;
     }
-    if let Some(antigravity) = app.try_state::<crate::antigravity::AntigravityManager>() {
-        let antigravity = antigravity.inner().clone();
-        antigravity.shutdown().await;
-    }
     app.request_restart();
 }
 
@@ -1506,21 +1462,5 @@ mod tests {
             .unavailable
             .is_none());
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn only_the_automatic_choice_may_start_a_vendor_cli() {
-        assert!(Source::Default.uses_default_cli());
-        for source in [
-            Source::Unavailable,
-            Source::AntigravityApp,
-            Source::ClaudeKeychain,
-            Source::ClaudeFile(PathBuf::from("test")),
-            Source::AntigravityKeychain,
-            Source::Directory(PathBuf::from("test")),
-            Source::DevinDesktop(PathBuf::from("test")),
-        ] {
-            assert!(!source.uses_default_cli());
-        }
     }
 }
