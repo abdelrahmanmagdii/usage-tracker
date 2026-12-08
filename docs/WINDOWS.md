@@ -48,7 +48,7 @@ At least one provider must have a supported local login to show real usage.
 | Cursor | Off by default (see the README). When turned on: `%APPDATA%\Cursor\User\globalStorage\state.vscdb`. Sign in inside Cursor. |
 | OpenCode Go | `%USERPROFILE%\.local\share\opencode\auth.json`, or `%XDG_DATA_HOME%\opencode\auth.json`. Requires a Go login, rather than a Zen entry. |
 | Devin CLI | Off by default (see the README). When turned on: `%USERPROFILE%\.local\share\devin\credentials.toml`, or `%XDG_DATA_HOME%\devin\credentials.toml`. Requires a CLI that writes this supported format. |
-| Antigravity | Google's `agy` CLI. Click **Connect** so the `agy` status line (`%USERPROFILE%\.gemini\antigravity-cli\settings.json`) passes its quota to UsageBar while `agy` runs; the program path uses its space-free short form, which `agy` needs. UsageBar never starts `agy`, never asks Google for allowances, and never reads the Antigravity app's private local server or its tokens. |
+| Antigravity | Google's `agy` CLI 1.5.22 or newer. Every 5 minutes (paused while you are away) UsageBar runs your own `agy.exe usage --json`, Google's read-only quota command, which starts no conversation. Click **Connect** so the `agy` status line (`%USERPROFILE%\.gemini\antigravity-cli\settings.json`) also passes its quota to UsageBar while `agy` runs; the program path uses its space-free short form, which `agy` needs. UsageBar never reads the Antigravity login, never asks Google for allowances itself, and never reads the Antigravity app's private local server or its tokens. |
 | Gemini CLI | Retired (see the README). Use Antigravity for Gemini models. |
 
 Windows home directories use `USERPROFILE`, with `HOME` as a fallback.

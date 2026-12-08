@@ -135,6 +135,38 @@ pub fn finite_f64(value: Option<&Value>) -> Option<f64> {
     .filter(|number: &f64| number.is_finite())
 }
 
+/// A window whose reset time has passed reads as unused until the next report.
+pub fn clear_passed_resets(limits: &mut Value, now: u64) {
+    let Some(by_id) = limits
+        .get_mut("rateLimitsByLimitId")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for entry in by_id.values_mut() {
+        let mut reset = false;
+        for kind in ["primary", "secondary"] {
+            let Some(window) = entry.get_mut(kind).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if window
+                .get("resetsAt")
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at <= now as f64)
+            {
+                window.insert("usedPercent".into(), json!(0.0));
+                window.remove("resetsAt");
+                reset = true;
+            }
+        }
+        if reset {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("rateLimitReachedType");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

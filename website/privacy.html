@@ -43,7 +43,7 @@
         <li>Cursor (off unless you turn it on): its local login database, then Cursor’s usage API.</li>
         <li>OpenCode Go’s <code>auth.json</code>, then OpenCode’s usage API.</li>
         <li>Devin (off unless you turn it on): Devin CLI’s <code>~/.local/share/devin/credentials.toml</code> or, if you pick it in Settings, Devin Desktop’s local sign-in record, then Cognition’s usage API.</li>
-        <li>Antigravity from what your own <code>agy</code> program passes to its status line. No login or app token is read and UsageBar sends nothing.</li>
+        <li>Antigravity from your own <code>agy</code> program, which reports quota through <code>agy usage</code> without starting a conversation, and, if you connect it, from its status line. No login or app token is read and UsageBar sends nothing.</li>
         <li>Gemini CLI: not read any more. Use Antigravity for Gemini models.</li>
       </ul>
       <p>In Settings you can point a tool at another independently signed-in folder. UsageBar saves only that folder’s path and a name you choose, reads the tool’s own login file there, and never copies or changes a login.</p>

@@ -1,18 +1,24 @@
 //! Google Antigravity usage provider.
 //!
 //! The desktop app, the IDE and the `agy` CLI share one account quota. Like
-//! T3 Code, UsageBar never asks Google for it. Connect sets UsageBar as the
-//! `agy` status line command (`usagebar --antigravity-statusline <profile>`),
-//! so `agy` itself hands over its quota each time it redraws while it runs. A
-//! status line the user already had keeps drawing, run by UsageBar with the
-//! same JSON.
+//! T3 Code, UsageBar only gets it from `agy` itself, two ways:
+//!
+//! - `agy usage --json` (Antigravity CLI 1.5.22 and later), Google's
+//!   read-only quota command, which starts no conversation. UsageBar runs the
+//!   user's own `agy` for it every few minutes while the user is at the
+//!   computer, so the meter also follows use in the app and the IDE.
+//! - Connect sets UsageBar as the `agy` status line command
+//!   (`usagebar --antigravity-statusline <profile>`), so `agy` hands over its
+//!   quota each time it redraws while it runs. A status line the user already
+//!   had keeps drawing, run by UsageBar with the same JSON.
 //!
 //! UsageBar never reads or sends the Antigravity login, never talks to the
 //! Antigravity app's private local server or reads its access tokens, and
-//! never starts `agy` or the app. A missing tool is not an error.
+//! never starts the app. A missing tool is not an error.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -35,6 +41,15 @@ pub const STATUSLINE_FLAG: &str = "--antigravity-statusline";
 const TOOL: &str = "antigravity";
 const FIVE_HOUR_MINS: f64 = 300.0;
 const WEEKLY_MINS: f64 = 10_080.0;
+/// `agy usage` pace: every 5 minutes, as T3 Code does, since each `agy` start
+/// unpacks its bundle. Failures back off up to an hour; while the status line
+/// reports live, a check every 15 minutes is enough.
+const PROBE_PACE: crate::official_cli::CheckPace = crate::official_cli::CheckPace {
+    every: 5 * 60,
+    max: 60 * 60,
+    user_min: 30,
+    while_live: 15 * 60,
+};
 
 #[derive(Clone)]
 pub struct AntigravityManager {
@@ -44,6 +59,21 @@ pub struct AntigravityManager {
     /// Modification times of the saved status line quota and settings.json
     /// at the last check, so a new `agy` report refreshes the meter.
     stamp: Arc<Mutex<Option<String>>>,
+    probe: Arc<Mutex<ProbeState>>,
+}
+
+/// The last quota the user's own `agy usage` reported, per profile.
+#[derive(Default)]
+struct ProbeState {
+    profile: String,
+    last_attempt: u64,
+    failures: u32,
+    /// When it was read, and its `{ "groups": [...] }`.
+    last: Option<(u64, Value)>,
+    last_error: Option<String>,
+    /// Whether the `agy` at this path (and modification time) has `usage`,
+    /// so `agy --version` runs once per install or update.
+    has_usage: Option<(PathBuf, Option<SystemTime>, Option<bool>)>,
 }
 
 impl AntigravityManager {
@@ -53,6 +83,7 @@ impl AntigravityManager {
             state: Arc::new(RwLock::new(crate::demo::initial_antigravity())),
             refresh_lock: Arc::new(Mutex::new(())),
             stamp: Arc::new(Mutex::new(None)),
+            probe: Arc::new(Mutex::new(ProbeState::default())),
         }
     }
 
@@ -123,8 +154,6 @@ impl AntigravityManager {
             return Ok(self.snapshot().await);
         }
         let missing = missing_message(&source);
-        // Like T3 Code, UsageBar never asks Google for the allowances: `agy`
-        // passes its quota to its status line while it runs, and that is all.
         let dir = cli_dir(&source.source).filter(|dir| dir.is_dir());
         let settings = dir.as_ref().map(|dir| dir.join("settings.json"));
         let linked = settings
@@ -137,6 +166,7 @@ impl AntigravityManager {
             .and_then(|saved| saved.get("savedAt"))
             .and_then(Value::as_u64);
         let now = now_unix_seconds();
+        let checked = self.check_usage(&source, now, connect, saved_at).await;
         let context = accounts::context_from(
             "antigravity",
             &source,
@@ -166,8 +196,23 @@ impl AntigravityManager {
             )),
             _ => None,
         };
+        let live = saved.as_ref().map(|saved| {
+            (
+                saved_at.unwrap_or(now),
+                statusline_groups(saved.get("quota").unwrap_or(&Value::Null), now as f64),
+            )
+        });
 
-        let Some(saved) = saved else {
+        let Some((payload, updated_at)) = combine(checked.as_ref(), live) else {
+            // Why `agy usage` gave nothing, if it was asked, leads the message.
+            let probe_error = self
+                .probe
+                .lock()
+                .await
+                .last_error
+                .clone()
+                .map(|error| format!("{error}. "))
+                .unwrap_or_default();
             match linked {
                 None => {
                     if self.snapshot().await.updated_at.is_none() {
@@ -179,10 +224,9 @@ impl AntigravityManager {
                     if self.snapshot().await.updated_at.is_none() {
                         self.set_connection(
                             ConnectionState::NotAuthenticated,
-                            Some(
-                                "Connected. Run agy and the meter fills in from its status line."
-                                    .into(),
-                            ),
+                            Some(format!(
+                                "{probe_error}Connected. Run agy and the meter fills in from its status line."
+                            )),
                         )
                         .await;
                     }
@@ -193,7 +237,7 @@ impl AntigravityManager {
                         self.set_connection(
                             ConnectionState::Disconnected,
                             Some(format!(
-                                "Click Connect to let the Antigravity CLI pass its quota to UsageBar through its status line in {}; any status line you already have keeps working. The meter then moves while agy runs.",
+                                "{probe_error}Click Connect to let the Antigravity CLI pass its quota to UsageBar through its status line in {}; any status line you already have keeps working. The meter then moves while agy runs.",
                                 settings.as_deref().map(|path| path.display().to_string()).unwrap_or_default()
                             )),
                         )
@@ -221,26 +265,89 @@ impl AntigravityManager {
                 }
             }
         };
-        let saved_at = saved_at.unwrap_or(now);
         let current = self.snapshot().await;
-        // The reading already shown stays until the status line reports again.
+        // The reading already shown stays until either source reports again.
         if current.connection == ConnectionState::Connected
             && current
                 .updated_at
-                .is_some_and(|updated| updated >= saved_at)
+                .is_some_and(|updated| updated >= updated_at)
         {
             return match link_error {
                 Some(error) => Err(error),
                 None => Ok(current),
             };
         }
-        let payload = statusline_groups(saved.get("quota").unwrap_or(&Value::Null), now as f64);
-        self.publish(&plan, payload, &source, &context, saved_at)
+        self.publish(&plan, payload, &source, &context, updated_at, now)
             .await?;
         match link_error {
             Some(error) => Err(error),
             None => Ok(self.snapshot().await),
         }
+    }
+
+    /// Runs the user's own `agy usage --json` when a check is due, and returns
+    /// the newest reading this profile has.
+    async fn check_usage(
+        &self,
+        source: &ActiveSource,
+        now: u64,
+        user: bool,
+        statusline_at: Option<u64>,
+    ) -> Option<(u64, Value)> {
+        // `agy usage` reads only the sign-in in the home folder, so a pinned
+        // CLI folder relies on its status line.
+        if source.source != Source::Default {
+            return None;
+        }
+        let mut probe = self.probe.lock().await;
+        if probe.profile != source.id {
+            *probe = ProbeState {
+                profile: source.id.clone(),
+                ..ProbeState::default()
+            };
+        }
+        let due = crate::official_cli::check_due(
+            &PROBE_PACE,
+            probe.last_attempt,
+            probe.failures,
+            probe.last.as_ref().map(|(at, _)| *at),
+            now,
+            user,
+            statusline_at,
+        );
+        // Nobody is looking: wait until they are back, or until they open the
+        // popover or click Retry.
+        if !due || (!user && crate::platform::user_away()) {
+            return probe.last.clone();
+        }
+        probe.last_attempt = now;
+        let result = match crate::official_cli::find("agy") {
+            None => Err(missing_message(source)),
+            Some(exe) => match agy_has_usage(&mut probe, &exe).await {
+                Some(false) => Err(format!(
+                    "Update the Antigravity CLI to {} or newer with `agy update` so UsageBar can read its quota, then click Retry",
+                    crate::official_cli::AGY_USAGE_MIN_VERSION
+                )),
+                _ => match crate::statusline::app_data_dir() {
+                    Some(work) => {
+                        crate::official_cli::agy_usage(&exe, &work.join("agy-probe")).await
+                    }
+                    None => Err("UsageBar's data folder is unavailable".to_owned()),
+                },
+            },
+        };
+        match result {
+            Ok(groups) => {
+                probe.failures = 0;
+                probe.last_error = None;
+                probe.last = Some((now, groups));
+            }
+            Err(error) => {
+                probe.failures = probe.failures.saturating_add(1);
+                probe.last_error = Some(error);
+            }
+        }
+        probe.last.clone()
     }
 
     async fn publish(
@@ -250,13 +357,15 @@ impl AntigravityManager {
         source: &ActiveSource,
         context: &accounts::AccountContext,
         updated_at: u64,
+        now: u64,
     ) -> Result<(), String> {
-        let Some(normalized) = normalize_usage(&payload) else {
+        let Some(mut normalized) = normalize_usage(&payload) else {
             let message = "Antigravity did not report any quota windows".to_owned();
             self.set_connection(ConnectionState::Error, Some(message.clone()))
                 .await;
             return Err(message);
         };
+        crate::provider::clear_passed_resets(&mut normalized.rate_limits, now);
 
         {
             let mut state = self.state.write().await;
@@ -315,11 +424,51 @@ impl AntigravityManager {
 
 fn missing_message(source: &ActiveSource) -> String {
     match source.source {
-        Source::Default => "Antigravity quota comes from the agy CLI's status line. Install agy, then click Connect.".to_owned(),
+        Source::Default => format!(
+            "Antigravity quota comes from the agy CLI. Install agy {} or newer and sign in with Google, then click Retry.",
+            crate::official_cli::AGY_USAGE_MIN_VERSION
+        ),
         _ => format!(
             "No Antigravity CLI folder was found for “{}”.",
             source.label
         ),
+    }
+}
+
+/// Whether the `agy` at `exe` has the `usage` command. `agy --version` runs
+/// once per install or update; `None` when the version cannot be read.
+async fn agy_has_usage(probe: &mut ProbeState, exe: &Path) -> Option<bool> {
+    let modified = std::fs::metadata(exe).and_then(|meta| meta.modified()).ok();
+    if let Some((path, at, known)) = &probe.has_usage {
+        if path == exe && *at == modified {
+            return *known;
+        }
+    }
+    let known = crate::official_cli::agy_has_usage(exe).await;
+    probe.has_usage = Some((exe.to_path_buf(), modified, known));
+    known
+}
+
+/// The quota groups from the newest of both sources, and when that was read.
+/// A check carries every window; a newer status line report goes first, so
+/// the windows it carries replace the checked ones.
+fn combine(checked: Option<&(u64, Value)>, live: Option<(u64, Value)>) -> Option<(Value, u64)> {
+    let groups = |value: &Value| extract_groups(value).cloned().unwrap_or_default();
+    match (checked, live) {
+        (Some((checked_at, checked)), Some((live_at, live))) => {
+            let (first, second) = if live_at > *checked_at {
+                (groups(&live), groups(checked))
+            } else {
+                (groups(checked), groups(&live))
+            };
+            Some((
+                json!({ "groups": first.into_iter().chain(second).collect::<Vec<_>>() }),
+                live_at.max(*checked_at),
+            ))
+        }
+        (Some((at, checked)), None) => Some((checked.clone(), *at)),
+        (None, Some((at, live))) => Some((live, at)),
+        (None, None) => None,
     }
 }
 
@@ -1146,5 +1295,74 @@ mod tests {
         let root = PathBuf::from("profiles").join("agy");
         assert_eq!(cli_dir(&Source::Directory(root.clone())), Some(root));
         assert_eq!(cli_dir(&Source::Unavailable), None);
+    }
+
+    /// What `agy usage --json` reported, as `check_usage` keeps it.
+    fn checked_groups() -> Value {
+        crate::official_cli::tests::agy_usage_output()["command"]["data"].clone()
+    }
+
+    #[test]
+    fn agy_usage_output_gives_every_window() {
+        let normalized = normalize_usage(&checked_groups()).expect("windows");
+        let by_id = normalized.rate_limits["rateLimitsByLimitId"]
+            .as_object()
+            .expect("map");
+        assert_eq!(by_id.len(), 3);
+        let weekly = by_id["gemini-weekly"]
+            .pointer("/secondary/usedPercent")
+            .and_then(Value::as_f64)
+            .unwrap();
+        assert!((weekly - 56.7).abs() < 0.05);
+        assert_eq!(
+            by_id["gemini-5h"].get("rateLimitReachedType"),
+            Some(&json!("limit_reached"))
+        );
+        // An untouched bucket reports a 1970 reset: unused, with no countdown.
+        assert_eq!(
+            by_id["3p-5h"].pointer("/primary/usedPercent"),
+            Some(&json!(0.0))
+        );
+        assert_eq!(by_id["3p-5h"].pointer("/primary/resetsAt"), None);
+    }
+
+    #[test]
+    fn a_newer_status_line_report_replaces_only_its_own_windows() {
+        let checked = (100, checked_groups());
+        let quota = json!({ "gemini-5h": { "remaining_fraction": 0.25, "reset_time": "2099-01-01T00:00:00Z" } });
+        let live = (200, statusline_groups(&quota, 150.0));
+        let (payload, at) = combine(Some(&checked), Some(live.clone())).unwrap();
+        assert_eq!(at, 200);
+        let limits = normalize_usage(&payload).unwrap().rate_limits;
+        let by_id = limits["rateLimitsByLimitId"].as_object().unwrap();
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(
+            by_id["gemini-5h"].pointer("/primary/usedPercent"),
+            Some(&json!(75.0))
+        );
+
+        // An older status line report does not undo a newer check.
+        let (payload, at) = combine(Some(&(300, checked_groups())), Some(live)).unwrap();
+        assert_eq!(at, 300);
+        let limits = normalize_usage(&payload).unwrap().rate_limits;
+        assert_eq!(
+            limits.pointer("/rateLimitsByLimitId/gemini-5h/primary/usedPercent"),
+            Some(&json!(100.0))
+        );
+        assert!(combine(None, None).is_none());
+    }
+
+    #[test]
+    fn a_checked_window_past_its_reset_reads_as_unused() {
+        let mut limits = normalize_usage(&checked_groups()).unwrap().rate_limits;
+        // 2026-12-03: the 5-hour window reset the day before.
+        crate::provider::clear_passed_resets(&mut limits, 1_796_300_000);
+        let by_id = limits["rateLimitsByLimitId"].as_object().unwrap();
+        assert_eq!(
+            by_id["gemini-5h"].pointer("/primary/usedPercent"),
+            Some(&json!(0.0))
+        );
+        assert_eq!(by_id["gemini-5h"].get("rateLimitReachedType"), None);
+        assert!(by_id["gemini-weekly"].pointer("/secondary/usedPercent") != Some(&json!(0.0)));
     }
 }

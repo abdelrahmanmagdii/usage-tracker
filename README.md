@@ -193,13 +193,13 @@ These two meters can only read quota by sending the tool's own stored login to a
 
 ### Antigravity
 
-Like T3 Code, UsageBar never asks Google for Antigravity allowances. The app, the IDE and the `agy` CLI share one account quota, and `agy` hands that quota to its own status line each time it redraws.
+The app, the IDE and the `agy` CLI share one account quota, and UsageBar gets it only from your own `agy`, the way T3 Code does.
 
-UsageBar does not talk to the Antigravity app's private local server or read the access tokens it keeps for that server. Google added those tokens to keep other programs out, so a meter that reads them risks the account.
+Every 5 minutes UsageBar runs `agy usage --json`, the read-only quota command Google added in Antigravity CLI 1.5.22. It starts no conversation and no model runs; `agy` makes its usual request with its own login. While you have been away from the keyboard for 10 minutes, these checks pause; the next one runs when you are back or open the popover. UsageBar checks `agy --version` once per install and never gives an older `agy` the `usage` command; run `agy update` if the meter asks for 1.5.22. API-key and Cloud project variables are removed for that process, and `agy` is told not to update itself. The answer carries the Gemini and Claude/GPT 5-hour and weekly windows, so the meter also follows what you use in the app and the IDE.
 
-Click **Connect** and UsageBar sets itself as the status line command in `~/.gemini/antigravity-cli/settings.json`; `agy` then hands it the same 5-hour and weekly quota each time it redraws. A status line you already had keeps drawing, run by UsageBar with the same JSON. UsageBar saves only the quota, the plan name and a hashed account id, never the email. Settings → **Disconnect from Antigravity CLI** puts your old status line back.
+For live updates while `agy` runs, click **Connect** and UsageBar sets itself as the status line command in `~/.gemini/antigravity-cli/settings.json`; `agy` then hands it the same quota each time it redraws. A status line you already had keeps drawing, run by UsageBar with the same JSON. UsageBar saves only the quota, the plan name and a hashed account id, never the email. Settings → **Disconnect from Antigravity CLI** puts your old status line back. A pinned CLI folder in Settings uses only its status line, since `agy usage` reads the sign-in in your home folder.
 
-So the meter moves while `agy` runs and keeps its last reading in between; windows read as unused once their reset time passes. UsageBar never reads or sends the Antigravity login and never starts `agy` or the app. If the `agy` CLI folder is not found, the Antigravity section stays hidden.
+UsageBar never reads or sends the Antigravity login, never talks to the Antigravity app's private local server or reads the access tokens it keeps for that server (Google added those to keep other programs out, so a meter that reads them risks the account), and never starts the app. Windows read as unused once their reset time passes. If the `agy` CLI folder is not found, the Antigravity section stays hidden.
 
 ### Gemini CLI
 
@@ -244,7 +244,7 @@ Private usage stays on this Mac. UsageBar does not read the contents of Codex cr
 - Cursor (off by default) — [`src-tauri/src/cursor.rs`](src-tauri/src/cursor.rs): reads the local login database and sends the token only to `api2.cursor.sh`.
 - OpenCode Go — [`src-tauri/src/opencode.rs`](src-tauri/src/opencode.rs): reads `auth.json` and sends the key only to `opencode.ai`.
 - Devin CLI (off by default) — [`src-tauri/src/devin.rs`](src-tauri/src/devin.rs): reads `~/.local/share/devin/credentials.toml` and sends the key only to the API server the CLI itself uses (typically `server.codeium.com`).
-- Antigravity — [`src-tauri/src/antigravity.rs`](src-tauri/src/antigravity.rs): reads only what the `agy` status line passes it. No login or app token is read, `agy` is never started, and nothing is sent.
+- Antigravity — [`src-tauri/src/antigravity.rs`](src-tauri/src/antigravity.rs): reads no login or app token. Your own `agy` reports quota through `agy usage --json` (no conversation, no model run), and, once connected, its status line passes quota locally. UsageBar itself sends nothing anywhere.
 - Gemini CLI — [`src-tauri/src/gemini.rs`](src-tauri/src/gemini.rs): retired. Reads no login and sends nothing.
 
 In every case the credential is **never written or rotated**, never shown in the UI, and never sent to a UsageBar server. If a session expires, the meter asks you to sign in through that tool again.

@@ -109,7 +109,7 @@ UsageBar does not operate a backend. Quota is never sent to the developer.
 - Cursor (off by default): local login database to https://api2.cursor.sh
 - OpenCode Go: local auth.json to https://opencode.ai/zen/go/v1/usage
 - Devin CLI (off by default): local credentials.toml to the CLI's API server (typically https://server.codeium.com)
-- Antigravity: none. Quota comes only from what the user's agy CLI passes to its status line.
+- Antigravity: none. The user's own agy program reports quota when asked (`agy usage --json`, no conversation), and its status line can pass quota to UsageBar locally.
 - Gemini CLI: none. The meter is retired and reads nothing.
 - Tibo Watch (optional reset radar): public JSON at https://raw.githubusercontent.com/abdelrahmanmagdii/usage-tracker/main/data/resets.json, plus public Bluesky posts via https://public.api.bsky.app
 No payment processor. No UsageBar authentication. HTTPS only; ITSAppUsesNonExemptEncryption is false.

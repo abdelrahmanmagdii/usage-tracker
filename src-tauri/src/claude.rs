@@ -47,6 +47,12 @@ const PROBE_USER_MIN_SECS: u64 = 30;
 /// While the status line reports live, a check this recent is enough for the
 /// plan name and the per-model windows it does not carry.
 const PROBE_WHILE_LIVE_SECS: u64 = 15 * 60;
+const PROBE_PACE: crate::official_cli::CheckPace = crate::official_cli::CheckPace {
+    every: PROBE_EVERY_SECS,
+    max: PROBE_MAX_SECS,
+    user_min: PROBE_USER_MIN_SECS,
+    while_live: PROBE_WHILE_LIVE_SECS,
+};
 
 /// Shown when no `claude` program is installed. The VS Code (or other editor)
 /// extension carries a private copy that UsageBar leaves alone, so people who
@@ -517,25 +523,15 @@ fn status_text(value: &Value) -> String {
 /// Whether a usage check is due: the steady cadence (backing off after
 /// failures), sooner on a click, and rarer while the status line reports live.
 fn probe_due(probe: &ProbeState, now: u64, user: bool, statusline_at: Option<u64>) -> bool {
-    let spacing = if user {
-        PROBE_USER_MIN_SECS
-    } else if probe.failures == 0 {
-        PROBE_EVERY_SECS
-    } else {
-        PROBE_EVERY_SECS
-            .saturating_mul(1 << probe.failures.min(4))
-            .min(PROBE_MAX_SECS)
-    };
-    if probe.last_attempt != 0 && now.saturating_sub(probe.last_attempt) < spacing {
-        return false;
-    }
-    let live =
-        statusline_at.is_some_and(|at| now.saturating_sub(at) < crate::registry::STALE_AFTER_SECS);
-    let recent = probe
-        .last
-        .as_ref()
-        .is_some_and(|reading| now.saturating_sub(reading.at) < PROBE_WHILE_LIVE_SECS);
-    user || !(live && recent)
+    crate::official_cli::check_due(
+        &PROBE_PACE,
+        probe.last_attempt,
+        probe.failures,
+        probe.last.as_ref().map(|reading| reading.at),
+        now,
+        user,
+        statusline_at,
+    )
 }
 
 /// The meter's windows from the newest of both sources, and when they were
@@ -564,40 +560,8 @@ fn combine(
         (None, Some(live)) => live,
         (None, None) => return None,
     };
-    clear_passed_resets(&mut limits, now);
+    crate::provider::clear_passed_resets(&mut limits, now);
     Some((limits, updated_at))
-}
-
-/// A window whose reset time has passed reads as unused until the next report.
-fn clear_passed_resets(limits: &mut Value, now: u64) {
-    let Some(by_id) = limits
-        .get_mut("rateLimitsByLimitId")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
-    };
-    for entry in by_id.values_mut() {
-        let mut reset = false;
-        for kind in ["primary", "secondary"] {
-            let Some(window) = entry.get_mut(kind).and_then(Value::as_object_mut) else {
-                continue;
-            };
-            if window
-                .get("resetsAt")
-                .and_then(Value::as_f64)
-                .is_some_and(|at| at <= now as f64)
-            {
-                window.insert("usedPercent".into(), json!(0.0));
-                window.remove("resetsAt");
-                reset = true;
-            }
-        }
-        if reset {
-            if let Some(entry) = entry.as_object_mut() {
-                entry.remove("rateLimitReachedType");
-            }
-        }
-    }
 }
 
 /// Reshapes the status line's `rate_limits` into the `rateLimitsByLimitId`

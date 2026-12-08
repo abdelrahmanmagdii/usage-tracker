@@ -154,11 +154,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Antigravity",
     accent: "antigravity",
     icon: Sparkle,
-    setup: "Install Google's agy CLI, then click Connect so its status line passes its quota to UsageBar while agy runs.",
-    signedOutHint: "the agy CLI has not reported quota yet. Click Connect, then run agy.",
+    setup: "Install Google's agy CLI 1.5.22 or newer and sign in. Click Connect for live updates from its status line while agy runs.",
+    signedOutHint: "the agy CLI has not reported quota yet. Run agy update and sign in with Google, then click Retry.",
     onboarding: {
-      connected: "Updated by the agy CLI's status line while it runs",
-      signIn: "Click Connect, then run agy",
+      connected: "Checked with agy usage every few minutes, and live from its status line",
+      signIn: "Update agy to 1.5.22 or newer and sign in",
     },
   },
   {

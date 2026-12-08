@@ -1,10 +1,11 @@
-//! Usage reports asked of Claude Code itself, the way T3 Code does it.
+//! Usage reports asked of the tools' own programs, the way T3 Code does it.
 //!
 //! Claude Code answers a `get_usage` request on its SDK control channel (the
 //! request the Agent SDK documents for usage meters) without running a model.
-//! UsageBar runs the copy the user installed, so Claude Code makes its own
-//! usual request with its own login. UsageBar never reads, sends or renews
-//! that login.
+//! The Antigravity CLI (1.5.22 and later) has `agy usage --json`, Google's
+//! read-only quota command that starts no conversation. UsageBar runs the
+//! copies the user installed, so each tool makes its own usual request with
+//! its own login. UsageBar never reads, sends or renews those logins.
 //!
 //! Each run is bounded: no prompt is ever sent, a timeout kills the process,
 //! and output is capped.
@@ -19,6 +20,34 @@ use tokio::process::Command;
 
 /// T3 Code's deadline: native Claude Code can start slowly on Windows.
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(25);
+/// T3 Code's deadline for `agy usage`: each `agy` start unpacks its bundle.
+const AGY_TIMEOUT: Duration = Duration::from_secs(30);
+const AGY_MAX_ERROR_BYTES: u64 = 16 << 10;
+/// The first Antigravity CLI with `agy usage`.
+pub const AGY_USAGE_MIN_VERSION: &str = "1.5.22";
+/// Variables that would point `agy` at an API key, a Cloud project or another
+/// config folder instead of the user's own sign-in, or make it update itself
+/// (the list T3 Code removes before `agy usage`).
+const AGY_REMOVED_VARIABLES: [&str; 18] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GEMINI_HOME",
+    "BROWSER",
+    "PYTHONUNBUFFERED",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
+];
 const MAX_OUTPUT_BYTES: usize = 4 << 20;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How UsageBar names itself to Claude Code, the way T3 Code does
@@ -61,6 +90,47 @@ const CLAUDE_SHIM_TARGETS: [&[&str]; 2] = [
         "claude.exe",
     ],
 ];
+
+/// How often a tool's own program may be asked for usage.
+pub struct CheckPace {
+    /// Spacing between background checks.
+    pub every: u64,
+    /// The longest spacing failures back off to.
+    pub max: u64,
+    /// A Retry or Connect click may check again this soon.
+    pub user_min: u64,
+    /// While the status line reports live, a check this recent is enough.
+    pub while_live: u64,
+}
+
+/// Whether a usage check is due: the steady pace (backing off after
+/// failures), sooner on a click, and rarer while the status line reports live.
+pub fn check_due(
+    pace: &CheckPace,
+    last_attempt: u64,
+    failures: u32,
+    last_reading_at: Option<u64>,
+    now: u64,
+    user: bool,
+    statusline_at: Option<u64>,
+) -> bool {
+    let spacing = if user {
+        pace.user_min
+    } else if failures == 0 {
+        pace.every
+    } else {
+        pace.every
+            .saturating_mul(1 << failures.min(4))
+            .min(pace.max)
+    };
+    if last_attempt != 0 && now.saturating_sub(last_attempt) < spacing {
+        return false;
+    }
+    let live =
+        statusline_at.is_some_and(|at| now.saturating_sub(at) < crate::registry::STALE_AFTER_SECS);
+    let recent = last_reading_at.is_some_and(|at| now.saturating_sub(at) < pace.while_live);
+    user || !(live && recent)
+}
 
 /// Where a tool's program is installed. Apps opened from Finder get launchd's
 /// minimal PATH, so the usual install folders are checked by name too. On
@@ -327,8 +397,124 @@ fn usage_answer(message: &Value) -> Option<Result<ClaudeUsage, String>> {
     })
 }
 
+/// The `agy` command, without variables that would switch it to another
+/// login or let it update itself.
+fn agy_command(exe: &Path) -> Command {
+    let mut command = hidden(exe);
+    for name in AGY_REMOVED_VARIABLES {
+        command.env_remove(name);
+    }
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command
+}
+
+/// Whether the installed `agy` has the `usage` command, from `agy --version`.
+/// `None` when the version cannot be read. Older versions are never given
+/// `usage`, so it cannot be taken for anything else.
+pub async fn agy_has_usage(exe: &Path) -> Option<bool> {
+    let mut command = agy_command(exe);
+    command.arg("--version");
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().find_map(parse_version)?;
+    Some(version >= parse_version(AGY_USAGE_MIN_VERSION)?)
+}
+
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.trim_start_matches('v').split('.');
+    let mut next = || -> Option<u64> { parts.next()?.parse().ok() };
+    Some((next()?, next()?, next()?))
+}
+
+/// Asks the user's own `agy` for the account quota with `agy usage --json`,
+/// as T3 Code does: the command Google added to read quota without starting
+/// a conversation. Returns the reported `{ "groups": [...] }`.
+pub async fn agy_usage(exe: &Path, work_dir: &Path) -> Result<Value, String> {
+    std::fs::create_dir_all(work_dir).map_err(|error| error.to_string())?;
+    let mut command = agy_command(exe);
+    command
+        .args(["usage", "--json"])
+        .current_dir(work_dir)
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("The Antigravity CLI could not be started: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("The Antigravity CLI has no output pipe")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("The Antigravity CLI has no error pipe")?;
+    let run = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdout = stdout.take(MAX_OUTPUT_BYTES as u64);
+        let mut stderr = stderr.take(AGY_MAX_ERROR_BYTES);
+        let (read, _) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err),);
+        read.map_err(|error| error.to_string())?;
+        let status = child.wait().await.map_err(|error| error.to_string())?;
+        Ok::<_, String>((status, out, err))
+    };
+    let result = tokio::time::timeout(AGY_TIMEOUT, run).await;
+    let (status, out, err) = match result {
+        Ok(done) => done?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("The Antigravity CLI did not report its quota in time".to_owned());
+        }
+    };
+    agy_usage_answer(
+        status.success().then_some(()).ok_or(status.code()),
+        &out,
+        &err,
+    )
+}
+
+/// The quota groups in `agy usage --json` output, or why there are none. Only
+/// the exit code is ever repeated, never the CLI's own output.
+fn agy_usage_answer(
+    exit: Result<(), Option<i32>>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Value, String> {
+    if let Err(code) = exit {
+        let error = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+        return Err(if error.contains("please sign in") {
+            "The Antigravity CLI is not signed in. Run agy and sign in with Google, then click Retry".to_owned()
+        } else if error.contains("unexpected argument \"usage\"") {
+            format!("This Antigravity CLI cannot report quota. Update it to {AGY_USAGE_MIN_VERSION} or newer with `agy update`, then click Retry")
+        } else {
+            format!(
+                "The Antigravity CLI could not report its quota (exit code {})",
+                code.map(|code| code.to_string())
+                    .unwrap_or_else(|| "none".into())
+            )
+        });
+    }
+    let parsed: Value = serde_json::from_slice(stdout)
+        .map_err(|_| "The Antigravity CLI's quota report could not be read".to_owned())?;
+    let data = parsed
+        .get("command")
+        .filter(|command| command.get("name").and_then(Value::as_str) == Some("usage"))
+        .and_then(|command| command.get("data"));
+    match data {
+        Some(data)
+            if parsed.get("status").and_then(Value::as_str) == Some("SUCCESS")
+                && data.get("groups").is_some_and(Value::is_array) =>
+        {
+            Ok(data.clone())
+        }
+        _ => Err("The Antigravity CLI did not report any quota".to_owned()),
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -412,6 +598,76 @@ mod tests {
             .unwrap()
             .unwrap_err()
             .contains("not logged in"));
+    }
+
+    /// `agy usage --json` output recorded from Antigravity CLI 1.5.22 (by T3 Code).
+    pub(crate) fn agy_usage_output() -> Value {
+        json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "",
+            "command": { "name": "usage", "data": { "groups": [
+                { "name": "Gemini Models", "buckets": [
+                    { "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                      "remaining_fraction": 0.4327886402606964, "reset_time": "2026-12-08T06:54:52Z" },
+                    { "id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                      "remaining_fraction": 0, "reset_time": "2026-12-02T20:37:12Z" }
+                ] },
+                { "name": "Claude and GPT models", "buckets": [
+                    { "id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                      "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z" }
+                ] }
+            ] } }
+        })
+    }
+
+    #[test]
+    fn only_the_quota_groups_are_taken_from_agy_output() {
+        let out = agy_usage_output().to_string();
+        let data = agy_usage_answer(Ok(()), out.as_bytes(), b"").unwrap();
+        assert_eq!(data["groups"].as_array().unwrap().len(), 2);
+
+        let empty = json!({ "status": "SUCCESS", "command": { "name": "usage", "data": {} } });
+        assert!(agy_usage_answer(Ok(()), empty.to_string().as_bytes(), b"").is_err());
+        assert!(agy_usage_answer(Ok(()), b"not json", b"").is_err());
+    }
+
+    #[test]
+    fn agy_failures_say_what_to_do_without_repeating_its_output() {
+        let signed_out =
+            agy_usage_answer(Err(Some(1)), b"", b"Error: Please sign in first").unwrap_err();
+        assert!(signed_out.contains("not signed in"));
+        let old = agy_usage_answer(
+            Err(Some(2)),
+            b"",
+            b"error: unexpected argument \"usage\" found",
+        )
+        .unwrap_err();
+        assert!(old.contains("agy update"));
+        let other = agy_usage_answer(Err(Some(1)), b"", b"secret details").unwrap_err();
+        assert!(other.contains("exit code 1"));
+        assert!(!other.contains("secret"));
+    }
+
+    #[test]
+    fn agy_versions_compare_numerically() {
+        let min = parse_version(AGY_USAGE_MIN_VERSION).unwrap();
+        assert!(parse_version("1.5.13").unwrap() < min);
+        assert!(parse_version("1.5.22").unwrap() >= min);
+        assert!(parse_version("v1.10.0").unwrap() > min);
+        assert_eq!(parse_version("agy"), None);
+    }
+
+    /// Asks the real installed `agy` once. Run with
+    /// `cargo test live_ -- --ignored` with agy 1.5.22 or newer signed in.
+    #[tokio::test]
+    #[ignore = "runs the installed agy"]
+    async fn live_agy_reports_quota() {
+        let exe = find("agy").expect("agy installed");
+        assert_eq!(agy_has_usage(&exe).await, Some(true));
+        let work = tempfile::tempdir().unwrap();
+        let data = agy_usage(&exe, work.path()).await.unwrap();
+        assert!(!data["groups"].as_array().unwrap().is_empty());
     }
 
     /// Asks the real installed `claude` once. Run with
