@@ -1,6 +1,14 @@
 {
-  "updatedAt": "2026-12-03T16:36:44.945Z",
+  "updatedAt": "2026-12-12T01:25:10.655Z",
   "events": [
+    {
+      "id": "tibo-bsky-3n4gc2pesjp2s",
+      "announcedAt": "2026-12-11T21:00:18.000Z",
+      "occursAt": "2026-12-12T04:00:00.000Z",
+      "source": "tibo",
+      "text": "Fun fact, 3X usage for GPT-6.3 Astra means that the resets hit 3X harder 👀 \n\nAnother fun fact, today is OpenAI's 11th birthday. It's December 11. Tweet went out at 11:11.\n\nTwo reasons to celebrate. Reset lands by 8pm PST. Enjoy.",
+      "sourceUrl": "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/3n4gc2pesjp2s"
+    },
     {
       "id": "tibo-bsky-3n3qs653h7w23",
       "announcedAt": "2026-12-03T07:47:17.000Z",
