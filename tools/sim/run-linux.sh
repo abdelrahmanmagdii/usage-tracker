@@ -76,16 +76,18 @@ trap 'rc=$?; set +e; cleanup; exit $rc' EXIT
 
 # ---- build -------------------------------------------------------------------
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
+# Demo mode and its control port exist only in a build with the `demo` feature.
+FEATURES=demo
 if [ "$BUILD" = 1 ]; then
   if [ "$MODE" = embedded ]; then
     say "building frontend (npm run build) and the binary with the frontend embedded"
     (cd "$ROOT" && npm run build) >>"$LOG" 2>&1
-    cargo build --manifest-path "$ROOT/src-tauri/Cargo.toml" --features tauri/custom-protocol >>"$LOG" 2>&1
+    cargo build --manifest-path "$ROOT/src-tauri/Cargo.toml" --features "tauri/custom-protocol $FEATURES" >>"$LOG" 2>&1
   else
     # A debug build loads `devUrl`; point it at this run's Vite port.
     say "building the binary (debug, devUrl http://localhost:$PORT)"
     TAURI_CONFIG="{\"build\":{\"devUrl\":\"http://localhost:$PORT\"}}" \
-      cargo build --manifest-path "$ROOT/src-tauri/Cargo.toml" >>"$LOG" 2>&1
+      cargo build --manifest-path "$ROOT/src-tauri/Cargo.toml" --features "$FEATURES" >>"$LOG" 2>&1
   fi
   # The target dir may be shared; keep our own copy of what we just built.
   cp "$CARGO_TARGET_DIR/debug/usagebar" "$OUT/usagebar"
@@ -132,7 +134,7 @@ setsid env "${ENVS[@]}" dbus-run-session -- "$BINARY" "${ARGS[@]}" >>"$LOG" 2>&1
 APP_PID=$!
 
 control() {
-  # One command per connection, one reply line (src-tauri/src/demo.rs).
+  # One command per connection, one reply line (src-tauri/src/demo/sample.rs).
   local reply=""
   exec 3<>"/dev/tcp/127.0.0.1/$CONTROL_PORT" || return 1
   printf '%s\n' "$1" >&3

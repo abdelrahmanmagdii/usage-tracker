@@ -63,7 +63,7 @@ describe("simulation model", () => {
     expect(model.connection("claude", T0).connection).toBe("connected");
     expect(model.connection("claude", T0 + 15 * 60).connection).toBe("not_authenticated");
     expect(model.connection("claude", T0 + 45 * 60).connection).toBe("connected");
-    expect(model.connection("devin", T0).refreshError).toMatch(/503/);
+    expect(model.connection("devin", T0).refreshError).toMatch(/could not be started/);
     model.events.push({ provider: "cursor", at: 0, until: 60, connection: "error", diagnostic: "x" });
     expect(model.connection("cursor", T0 + 30).connection).toBe("error");
     expect(model.connection("cursor", T0 + 90).connection).toBe("connected");
@@ -89,9 +89,19 @@ describe("simulated backend helpers", () => {
     const prefs = defaultPrefs();
     expect(serializePrefs(prefs)).not.toHaveProperty("providers");
     expect(serializePrefs(prefs)).not.toHaveProperty("usageAlertThresholds");
-    prefs.providers.cursor = { visible: false, trayWindow: "auto" };
+    prefs.providers.opencode = { visible: false, trayWindow: "auto" };
     prefs.usageAlertThresholds = [50];
-    expect(serializePrefs(prefs)).toMatchObject({ providers: { cursor: { visible: false } }, usageAlertThresholds: [50] });
+    expect(serializePrefs(prefs)).toMatchObject({ providers: { opencode: { visible: false } }, usageAlertThresholds: [50] });
+    // An entry equal to the tool's own default is dropped, as prefs.rs prunes
+    // it. Cursor is off by default: turned off it has no entry, and turned on
+    // it keeps an empty one, which is what says it is on.
+    prefs.providers.codex = { visible: true, trayWindow: "auto" };
+    prefs.providers.cursor = { visible: false, trayWindow: "auto" };
+    expect(serializePrefs(prefs).providers).toEqual({ opencode: { visible: false } });
+    prefs.providers.cursor = { visible: true, trayWindow: "auto" };
+    expect(serializePrefs(prefs).providers).toEqual({ opencode: { visible: false }, cursor: {} });
+    delete prefs.providers.codex;
+    delete prefs.providers.cursor;
     expect(serializePrefs(prefs)).not.toHaveProperty("paceAlerts");
     prefs.paceAlerts = false;
     expect(serializePrefs(prefs)).toMatchObject({ paceAlerts: false });

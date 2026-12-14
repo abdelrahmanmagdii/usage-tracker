@@ -1,8 +1,9 @@
-import { Diamond, Gem, MousePointer2, Sparkle, Sparkles, Terminal, type LucideIcon } from "lucide-react";
+import { Diamond, MousePointer2, Sparkle, Sparkles, Terminal, type LucideIcon } from "lucide-react";
 import type { CodexBackendState } from "../types/codex";
 import { deviceName } from "./platform";
+import accessFile from "../../src-tauri/providers.json";
 
-export const PROVIDER_IDS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity", "gemini"] as const;
+export const PROVIDER_IDS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export type ProviderPref = {
@@ -59,6 +60,34 @@ export function alertThresholds(prefs: AppPrefs): number[] {
   return list.length ? [...new Set(list)] : [80, 95];
 }
 
+/** How a read path reaches the vendor (see src-tauri/src/access.rs). */
+export type Access = "own-program" | "documented-api" | "unofficial";
+
+type ProviderAccess = {
+  id: string;
+  reads: { read: string; access: Access }[];
+  offByDefault?: boolean;
+  offNote?: string;
+};
+
+/** providers.json, shared with the backend: each tool's read paths, whether
+ * it is off until turned on, and the note Settings shows while it is off. */
+const ACCESS = (accessFile as { providers: ProviderAccess[] }).providers;
+
+function accessOf(id: ProviderId): ProviderAccess | undefined {
+  return ACCESS.find((entry) => entry.id === id);
+}
+
+/** Off until turned on in Settings, like `access::opt_in`. */
+export function isOptIn(id: ProviderId): boolean {
+  return accessOf(id)?.offByDefault === true;
+}
+
+/** How a tool's quota read reaches the vendor. */
+export function quotaAccess(id: ProviderId): Access | undefined {
+  return accessOf(id)?.reads.find((read) => read.read === "quota")?.access;
+}
+
 export type ProviderInfo = {
   id: ProviderId;
   label: string;
@@ -74,16 +103,18 @@ export type ProviderInfo = {
   /** Setup-guide status line: what UsageBar reads once connected, and the
    * step to take when the backend gave no diagnostic. */
   onboarding: { connected: string; signIn: string };
-  /** Set for tools that are off until turned on: why, shown in Settings. */
-  optInWarning?: string;
+  /** Set for tools that are off until turned on: what turning it on does,
+   * shown in Settings. Comes from providers.json. */
+  offNote?: string;
 };
 
 /**
  * Every provider the popover knows, in display order. App.tsx renders the
  * sections, the refresh-all button, the setup guide and the missing list
- * from this one table, so a new provider is one entry here plus its hook.
+ * from this one table, so a new provider is one entry here plus its hook
+ * (and its row in providers.json).
  */
-export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
+const CATALOG_ROWS: readonly Omit<ProviderInfo, "offNote">[] = [
   {
     id: "codex",
     label: "Codex",
@@ -92,7 +123,7 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     setup: "Install the Codex CLI, sign in, and leave codex on your PATH.",
     signedOutHint: null,
     onboarding: {
-      connected: "Connected through the Codex app server",
+      connected: "Checked with your own codex app-server",
       signIn: "Sign in with the codex CLI, then retry",
     },
   },
@@ -101,10 +132,10 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Claude Code",
     accent: "claude",
     icon: Sparkles,
-    setup: "Install Claude Code, then click Connect so its status line passes your usage to UsageBar.",
+    setup: "Install Claude Code and sign in. Click Connect for live updates from its status line.",
     signedOutHint: "Claude Code has not reported usage yet. Send a message in Claude Code and the meter updates on its own.",
     onboarding: {
-      connected: "Updated by Claude Code's status line while you use it",
+      connected: "Checked with your own claude every 15 minutes, and live from its status line",
       signIn: "Click Connect to add UsageBar to Claude Code's status line",
     },
   },
@@ -113,14 +144,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Cursor",
     accent: "cursor",
     icon: MousePointer2,
-    // deviceName, not "Mac": the Windows build shows this list too.
-    setup: `Sign in through the Cursor app on this ${deviceName}.`,
-    signedOutHint: "the stored Cursor login was rejected. Sign in through the Cursor app, then retry.",
-    optInWarning:
-      "Off by default. Turning it on sends the login the Cursor app keeps to Cursor's internal dashboard API. Cursor's terms forbid accessing internal parts of its service; no bans are known for this, but the risk is yours.",
+    setup: "Add a personal Cursor API key in Settings.",
+    signedOutHint: "Cursor needs a working API key. Create a new one and save it in Settings.",
     onboarding: {
-      connected: "Reading the login kept by the Cursor app",
-      signIn: "Sign in through the Cursor app",
+      connected: "Reading usage with your Cursor API key",
+      signIn: "Add a Cursor API key in Settings",
     },
   },
   {
@@ -140,13 +168,11 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     label: "Devin",
     accent: "devin",
     icon: Diamond,
-    setup: `Sign in to the Devin CLI (devin auth login) or the Devin Desktop app on this ${deviceName}, then pick that source in Settings › Accounts. The CLI is the default.`,
-    signedOutHint: "the Devin login you chose was rejected. Sign in again in that app (the Devin Desktop app, or `devin auth login` for the CLI).",
-    optInWarning:
-      "Off by default. Turning it on sends the key the Devin CLI keeps to an undocumented Cognition status endpoint. No rule against this is known, but it is not an official API.",
+    setup: `Install the Devin CLI on this ${deviceName} and sign in with devin auth login.`,
+    signedOutHint: "the Devin CLI has not saved a newer quota. Run `devin auth login`, then try again.",
     onboarding: {
-      connected: "Reading the login of the Devin source chosen in Settings",
-      signIn: "Sign in to the Devin source chosen in Settings (CLI or Desktop)",
+      connected: "Reading the quota your Devin CLI saves",
+      signIn: "Install the Devin CLI and run devin auth login",
     },
   },
   {
@@ -157,27 +183,17 @@ export const PROVIDER_CATALOG: readonly ProviderInfo[] = [
     setup: "Install Google's agy CLI 1.5.22 or newer and sign in. Click Connect for live updates from its status line while agy runs.",
     signedOutHint: "the agy CLI has not reported quota yet. Run agy update and sign in with Google, then click Retry.",
     onboarding: {
-      connected: "Checked with agy usage every few minutes, and live from its status line",
+      connected: "Checked with agy usage every 15 minutes, and live from its status line",
       signIn: "Update agy to 1.5.22 or newer and sign in",
     },
   },
-  {
-    id: "gemini",
-    label: "Gemini CLI",
-    accent: "gemini",
-    // Antigravity already wears the Sparkle, and two identical glyphs in one
-    // popover read as one tool. The gem nods at the name instead.
-    icon: Gem,
-    setup: "UsageBar no longer reads Gemini CLI quota. Turn on Antigravity to track Gemini models.",
-    signedOutHint: "UsageBar no longer reads Gemini CLI quota. Turn on Antigravity to track Gemini models.",
-    optInWarning:
-      "No longer reads quota: the only source is your Gemini CLI login sent to a private Google API, which Google forbids for third-party tools. Use Antigravity to track Gemini models.",
-    onboarding: {
-      connected: "Gemini CLI quota is no longer read; use Antigravity",
-      signIn: "Turn on Antigravity to track Gemini models",
-    },
-  },
 ];
+
+/** The rows above with each opt-in tool's note from providers.json. */
+export const PROVIDER_CATALOG: readonly ProviderInfo[] = CATALOG_ROWS.map((info) => {
+  const note = accessOf(info.id)?.offNote;
+  return note ? { ...info, offNote: note } : info;
+});
 
 /** Claude reports "disconnected" until UsageBar is in its status line; its
  * Retry then connects it. */
@@ -185,11 +201,10 @@ export function retryLabel(state: CodexBackendState): string {
   return state.connection === "disconnected" ? "Connect" : "Retry";
 }
 
-/** The backend's command and event names, which follow one scheme per tool. */
+/** The event a tool's state arrives on. Reads and refreshes go through the
+ * backend's `get_provider_state` / `refresh_provider`, which take the id. */
 export function providerChannels(id: ProviderId) {
   return {
-    getCommand: `get_${id}_state`,
-    refreshCommand: `refresh_${id}`,
     event: `${id}://state`,
   };
 }
@@ -212,12 +227,10 @@ export function onboardingStatus(
   };
 }
 
-/** Off until turned on in Settings (matching `OPT_IN` in prefs.rs): the tools
- * whose catalog entry carries an `optInWarning`. */
+/** Opt-in tools need an entry that turns them on; the rest need none. */
 export function isVisible(prefs: AppPrefs, id: ProviderId): boolean {
   const pref = prefs.providers[id];
-  const optIn = PROVIDER_CATALOG.some((info) => info.id === id && info.optInWarning);
-  return optIn ? pref !== undefined && pref.visible !== false : pref?.visible !== false;
+  return isOptIn(id) ? pref !== undefined && pref.visible !== false : pref?.visible !== false;
 }
 
 export function trayWindow(prefs: AppPrefs, id: ProviderId): string {
@@ -235,11 +248,14 @@ export function withVisible(prefs: AppPrefs, id: ProviderId, visible: boolean): 
 }
 
 export function withTrayWindow(prefs: AppPrefs, id: ProviderId, window: string): AppPrefs {
+  // An opt-in tool with no entry is off; a new entry without `visible`
+  // would read as on.
+  const current = prefs.providers[id] ?? (isOptIn(id) ? { visible: false } : {});
   return {
     ...prefs,
     providers: {
       ...prefs.providers,
-      [id]: { ...prefs.providers[id], trayWindow: window },
+      [id]: { ...current, trayWindow: window },
     },
   };
 }

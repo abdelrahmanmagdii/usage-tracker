@@ -34,8 +34,6 @@ const MAX_CATALOG_BYTES: u64 = 256 * 1024;
 pub enum Source {
     /// The provider's long-standing automatic lookup.
     Default,
-    /// Devin Desktop user-data root (holds `User/globalStorage/state.vscdb`).
-    DevinDesktop(PathBuf),
     /// A Claude config folder, named by the credentials file inside it.
     ClaudeFile(PathBuf),
     /// A folder holding the provider's own credential file.
@@ -136,7 +134,10 @@ fn parse_catalog(raw: &[u8]) -> Catalog {
         return catalog;
     };
     for (key, raw_entry) in providers {
-        let Some(provider) = Provider::from_key(key) else {
+        let Some(provider) = Provider::from_key(key).filter(|provider| has_profiles(*provider))
+        else {
+            // Retired meters and tools without profiles (Devin's old CLI and
+            // Desktop folders): kept as they were, never used.
             catalog.preserved.insert(key.clone(), raw_entry.clone());
             continue;
         };
@@ -172,10 +173,7 @@ fn validate_entry(provider: &str, entry: &ProviderEntry) -> Result<(), String> {
             || profile.path.contains('\0')
             || !Path::new(&profile.path).is_absolute()
             || !seen.insert(profile.id.clone())
-            || !matches!(
-                (provider, profile.kind.as_deref()),
-                (_, None) | ("devin", Some("cli" | "desktop"))
-            )
+            || profile.kind.is_some()
         {
             return Err("a saved profile is malformed".into());
         }
@@ -223,13 +221,15 @@ fn load_catalog(path: &Path) -> Catalog {
     }
 }
 
+/// Devin reads only the Devin CLI's current login, through the CLI itself,
+/// and Cursor only the API key saved in Settings, so neither has profiles.
+pub fn has_profiles(provider: Provider) -> bool {
+    !matches!(provider, Provider::Devin | Provider::Cursor)
+}
+
 /// Built-in choices for a provider, default first.
-fn builtin_ids(provider: &str) -> Vec<&'static str> {
-    let mut ids = vec![DEFAULT_ID];
-    if provider == "devin" && cfg!(any(target_os = "macos", target_os = "windows")) {
-        ids.push("devin-desktop");
-    }
-    ids
+fn builtin_ids(_provider: &str) -> Vec<&'static str> {
+    vec![DEFAULT_ID]
 }
 
 fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
@@ -251,12 +251,6 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
         ("claude", DEFAULT_ID) => ("Default Claude Code folder", Source::Default),
         ("antigravity", DEFAULT_ID) => ("Automatic (agy status line)", Source::Default),
         ("devin", DEFAULT_ID) => ("Devin CLI (default)", Source::Default),
-        ("devin", "devin-desktop") => (
-            "Devin Desktop",
-            dirs::data_dir()
-                .map(|dir| Source::DevinDesktop(dir.join("Devin")))
-                .unwrap_or(Source::Unavailable),
-        ),
         ("codex", DEFAULT_ID) => ("Codex CLI (default)", Source::Default),
         (_, DEFAULT_ID) => ("Default login", Source::Default),
         _ => return None,
@@ -265,16 +259,12 @@ fn builtin(provider: &str, id: &str) -> Option<(String, Source)> {
 }
 
 /// The file inside a profile folder that proves it holds this provider's login.
-fn marker(provider: &str, kind: Option<&str>) -> Option<&'static str> {
-    Some(match (provider, kind) {
-        ("codex", _) => "auth.json",
-        ("claude", _) => ".credentials.json",
-        ("cursor", _) => "User/globalStorage/state.vscdb",
-        ("opencode", _) => "auth.json",
-        ("devin", Some("desktop")) => "User/globalStorage/state.vscdb",
-        ("devin", _) => "credentials.toml",
-        ("gemini", _) => "oauth_creds.json",
-        ("antigravity", _) => "antigravity-oauth-token",
+fn marker(provider: &str) -> Option<&'static str> {
+    Some(match provider {
+        "codex" => "auth.json",
+        "claude" => ".credentials.json",
+        "opencode" => "auth.json",
+        "antigravity" => "antigravity-oauth-token",
         _ => return None,
     })
 }
@@ -289,10 +279,7 @@ pub fn folder_hint(provider: &str) -> &'static str {
     match provider {
         "codex" => "An existing Codex home folder that holds auth.json for a separately signed-in account. Nothing is copied.",
         "claude" => "A Claude config folder (CLAUDE_CONFIG_DIR) that holds .credentials.json. Connect adds UsageBar to that folder's settings.json status line; the login itself is never read.",
-        "cursor" => "A Cursor user-data folder that holds User/globalStorage/state.vscdb.",
         "opencode" => "An OpenCode data folder that holds auth.json with an OpenCode Go key.",
-        "devin" => "A Devin CLI folder that holds credentials.toml, or a Devin Desktop user-data folder that holds User/globalStorage/state.vscdb.",
-        "gemini" => "A Gemini CLI folder that holds oauth_creds.json (and optionally settings.json).",
         "antigravity" => "An Antigravity CLI folder that holds antigravity-oauth-token. Connect adds UsageBar to that folder's settings.json status line; the login itself is never read.",
         _ => "",
     }
@@ -300,15 +287,14 @@ pub fn folder_hint(provider: &str) -> &'static str {
 
 fn custom_source(provider: &str, profile: &Profile) -> Source {
     let root = PathBuf::from(&profile.path);
-    match (provider, profile.kind.as_deref()) {
-        ("claude", _) => Source::ClaudeFile(root.join(".credentials.json")),
-        ("devin", Some("desktop")) => Source::DevinDesktop(root),
+    match provider {
+        "claude" => Source::ClaudeFile(root.join(".credentials.json")),
         _ => Source::Directory(root),
     }
 }
 
 fn custom_marker_present(provider: &str, profile: &Profile) -> bool {
-    marker(provider, profile.kind.as_deref())
+    marker(provider)
         .map(|relative| marker_path(Path::new(&profile.path), relative))
         .and_then(|path| std::fs::metadata(path).ok())
         .is_some_and(|metadata| metadata.is_file())
@@ -634,23 +620,14 @@ fn custom_id(provider: &str, canonical: &Path) -> String {
     format!("{CUSTOM_PREFIX}{}", &hex(&hasher.finalize())[..16])
 }
 
-/// Which marker a chosen folder holds. Devin has two shapes of login.
-fn detect_kind(provider: &str, root: &Path) -> Result<Option<String>, String> {
-    let present = |kind: Option<&str>| {
-        marker(provider, kind)
-            .map(|relative| marker_path(root, relative))
-            .and_then(|path| std::fs::metadata(path).ok())
-            .is_some_and(|metadata| metadata.is_file())
-    };
-    if provider == "devin" {
-        if present(Some("cli")) {
-            return Ok(Some("cli".into()));
-        }
-        if present(Some("desktop")) {
-            return Ok(Some("desktop".into()));
-        }
-    } else if present(None) {
-        return Ok(None);
+/// Whether a chosen folder holds this provider's login marker.
+fn require_marker(provider: &str, root: &Path) -> Result<(), String> {
+    let present = marker(provider)
+        .map(|relative| marker_path(root, relative))
+        .and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|metadata| metadata.is_file());
+    if present {
+        return Ok(());
     }
     Err(format!(
         "That folder does not hold a {} login. {}",
@@ -690,6 +667,12 @@ impl AccountStore {
         active: &ActiveSource,
     ) -> Result<AccountSourcesDto, String> {
         let key = provider.key();
+        if !has_profiles(provider) {
+            return Err(format!(
+                "{} reads only its CLI's current login.",
+                provider.display_name()
+            ));
+        }
         let mut current = self.lock();
         let mut next = current.clone();
         if let Some(problem) = next.problem_for(key) {
@@ -705,7 +688,7 @@ impl AccountStore {
             .filter(|text| text.chars().count() <= MAX_PATH_CHARS && !text.contains('\0'))
             .ok_or_else(|| "That folder path cannot be saved.".to_owned())?
             .to_owned();
-        let kind = detect_kind(key, &canonical)?;
+        require_marker(key, &canonical)?;
         let id = custom_id(key, &canonical);
         let label = clean_label(label, &canonical)?;
         let entry = next.providers.entry(key.to_owned()).or_default();
@@ -717,7 +700,7 @@ impl AccountStore {
                 id,
                 label,
                 path,
-                kind,
+                kind: None,
             });
         }
         self.save(&next)?;
@@ -968,9 +951,9 @@ mod tests {
         dir
     }
 
-    fn profile_dir(root: &Path, name: &str, provider: &str, kind: Option<&str>) -> PathBuf {
+    fn profile_dir(root: &Path, name: &str, provider: &str) -> PathBuf {
         let dir = root.join(name);
-        let file = marker_path(&dir, marker(provider, kind).unwrap());
+        let file = marker_path(&dir, marker(provider).unwrap());
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, b"x").unwrap();
         dir
@@ -989,27 +972,21 @@ mod tests {
     #[test]
     fn every_provider_has_a_marker_and_a_default() {
         for provider in Provider::ALL {
-            assert!(marker(provider.key(), None).is_some(), "{}", provider.key());
             assert!(builtin(provider.key(), DEFAULT_ID).is_some());
-            assert!(!folder_hint(provider.key()).is_empty());
+            if has_profiles(provider) {
+                assert!(marker(provider.key()).is_some(), "{}", provider.key());
+                assert!(!folder_hint(provider.key()).is_empty());
+            }
         }
-        assert_eq!(marker("devin", Some("cli")), Some("credentials.toml"));
-        assert_eq!(
-            marker("devin", Some("desktop")),
-            Some("User/globalStorage/state.vscdb")
-        );
-        assert_eq!(
-            marker("cursor", None),
-            Some("User/globalStorage/state.vscdb")
-        );
+        assert_eq!(marker("devin"), None);
+        assert_eq!(marker("cursor"), None);
     }
 
     #[test]
     fn registering_needs_the_marker_file_and_saves_only_paths_and_labels() {
         let root = temp_dir("add");
-        for provider in Provider::ALL {
-            let kind = (provider.key() == "devin").then_some("cli");
-            let dir = profile_dir(&root, provider.key(), provider.key(), kind);
+        for provider in Provider::ALL.into_iter().filter(|p| has_profiles(*p)) {
+            let dir = profile_dir(&root, provider.key(), provider.key());
             let store = store(&root);
             let active = active_for(&store, provider);
             let result = store.add(provider, &dir, Some("Work"), &active).unwrap();
@@ -1037,38 +1014,38 @@ mod tests {
     #[test]
     fn selection_persists_across_a_reload_and_dedupes_one_folder() {
         let root = temp_dir("persist");
-        let dir = profile_dir(&root, "work", "gemini", None);
+        let dir = profile_dir(&root, "work", "opencode");
         let store1 = store(&root);
-        let active = active_for(&store1, Provider::Gemini);
+        let active = active_for(&store1, Provider::OpenCode);
         store1
-            .add(Provider::Gemini, &dir, Some("Work"), &active)
+            .add(Provider::OpenCode, &dir, Some("Work"), &active)
             .unwrap();
         let again = store1
-            .add(Provider::Gemini, &dir, Some("Other"), &active)
+            .add(Provider::OpenCode, &dir, Some("Other"), &active)
             .unwrap();
         assert_eq!(again.choices.iter().filter(|c| c.custom).count(), 1);
         let id = again.choices.iter().find(|c| c.custom).unwrap().id.clone();
-        assert!(store1.select(Provider::Gemini, &id, &active).unwrap());
+        assert!(store1.select(Provider::OpenCode, &id, &active).unwrap());
 
         let reloaded = store(&root);
-        let resolved = active_for(&reloaded, Provider::Gemini);
+        let resolved = active_for(&reloaded, Provider::OpenCode);
         assert_eq!(resolved.id, id);
         assert_eq!(resolved.label, "Work");
         assert!(resolved.problem.is_none());
         assert!(matches!(resolved.source, Source::Directory(_)));
         // Selecting the active one again changes nothing.
-        assert!(!reloaded.select(Provider::Gemini, &id, &resolved).unwrap());
+        assert!(!reloaded.select(Provider::OpenCode, &id, &resolved).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn unknown_or_foreign_ids_are_rejected() {
         let root = temp_dir("ids");
-        let dir = profile_dir(&root, "w", "gemini", None);
+        let dir = profile_dir(&root, "w", "opencode");
         let store = store(&root);
-        let active = active_for(&store, Provider::Gemini);
+        let active = active_for(&store, Provider::OpenCode);
         let id = store
-            .add(Provider::Gemini, &dir, None, &active)
+            .add(Provider::OpenCode, &dir, None, &active)
             .unwrap()
             .choices
             .into_iter()
@@ -1076,21 +1053,23 @@ mod tests {
             .unwrap()
             .id;
         assert!(store
-            .select(Provider::Gemini, "custom-ffff", &active)
+            .select(Provider::OpenCode, "custom-ffff", &active)
             .is_err());
         assert!(store
-            .select(Provider::Gemini, "claude-file", &active)
+            .select(Provider::OpenCode, "claude-file", &active)
             .is_err());
-        // An id saved for Gemini cannot be used for Codex.
+        // An id saved for OpenCode cannot be used for Codex.
         assert!(store.select(Provider::Codex, &id, &active).is_err());
-        assert!(store.forget(Provider::Gemini, "default", &active).is_err());
+        assert!(store
+            .forget(Provider::OpenCode, "default", &active)
+            .is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_missing_folder_stays_selected_and_unavailable() {
         let root = temp_dir("missing");
-        let dir = profile_dir(&root, "work", "codex", None);
+        let dir = profile_dir(&root, "work", "codex");
         let store1 = store(&root);
         let active = active_for(&store1, Provider::Codex);
         let id = store1
@@ -1123,7 +1102,7 @@ mod tests {
             assert_eq!(resolved.source, Source::Unavailable);
             assert!(resolved.problem.is_some());
         }
-        let dir = profile_dir(&root, "w", "codex", None);
+        let dir = profile_dir(&root, "w", "codex");
         let active = active_for(&store, Provider::Codex);
         assert!(store.add(Provider::Codex, &dir, None, &active).is_err());
         assert!(store.select(Provider::Codex, "default", &active).is_err());
@@ -1136,9 +1115,36 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_gemini_entry_loads_and_is_left_as_it_was() {
+        // Builds that still had the Gemini CLI meter could save its profiles.
+        let root = temp_dir("gemini");
+        let gemini = root.join("gemini-home");
+        std::fs::write(
+            root.join("accounts.json"),
+            format!(
+                r#"{{"version":1,"providers":{{"gemini":{{"selected":"custom-0a","profiles":[{{"id":"custom-0a","label":"Work","path":{}}}]}}}}}}"#,
+                serde_json::to_string(&gemini.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+        let store = store(&root);
+        for provider in Provider::ALL {
+            assert!(active_for(&store, provider).problem.is_none());
+        }
+        let dir = profile_dir(&root, "w", "opencode");
+        let active = active_for(&store, Provider::OpenCode);
+        store.add(Provider::OpenCode, &dir, None, &active).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
+        assert_eq!(saved["providers"]["gemini"]["selected"], "custom-0a");
+        assert!(saved["providers"]["opencode"].is_object());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn one_broken_provider_entry_leaves_the_others_alone_and_is_preserved() {
         let root = temp_dir("partial");
-        let dir = profile_dir(&root, "w", "gemini", None);
+        let dir = profile_dir(&root, "w", "opencode");
         std::fs::write(
             root.join("accounts.json"),
             br#"{"version":1,"providers":{"codex":{"selected":"custom-zz","profiles":[]},"mystery":{"x":1}}}"#,
@@ -1149,9 +1155,9 @@ mod tests {
             active_for(&store, Provider::Codex).source,
             Source::Unavailable
         );
-        assert!(active_for(&store, Provider::Gemini).problem.is_none());
-        let active = active_for(&store, Provider::Gemini);
-        store.add(Provider::Gemini, &dir, None, &active).unwrap();
+        assert!(active_for(&store, Provider::OpenCode).problem.is_none());
+        let active = active_for(&store, Provider::OpenCode);
+        store.add(Provider::OpenCode, &dir, None, &active).unwrap();
         let saved: Value =
             serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
         assert_eq!(saved["providers"]["codex"]["selected"], "custom-zz");
@@ -1181,34 +1187,66 @@ mod tests {
     }
 
     #[test]
-    fn devin_remembers_the_kind_it_found_and_never_flips_it() {
+    fn saved_devin_profiles_load_are_ignored_and_kept() {
+        // Builds before Devin read through its CLI saved CLI and Desktop folders.
         let root = temp_dir("devin");
-        let desktop = profile_dir(&root, "desk", "devin", Some("desktop"));
+        std::fs::write(
+            root.join("accounts.json"),
+            br#"{"version":1,"providers":{"devin":{"selected":"custom-0b","profiles":[{"id":"custom-0b","label":"Desk","path":"/nowhere","kind":"desktop"}]}}}"#,
+        )
+        .unwrap();
         let store = store(&root);
-        let active = active_for(&store, Provider::Devin);
-        let id = store
-            .add(Provider::Devin, &desktop, None, &active)
-            .unwrap()
-            .choices
-            .into_iter()
-            .find(|c| c.custom)
-            .unwrap()
-            .id;
-        store.select(Provider::Devin, &id, &active).unwrap();
-        let resolved = active_for(&store, Provider::Devin);
-        assert!(matches!(resolved.source, Source::DevinDesktop(_)));
-        // The database vanishing leaves it a Desktop profile.
-        std::fs::remove_dir_all(&desktop).unwrap();
-        let resolved = active_for(&self::store(&root), Provider::Devin);
-        assert!(matches!(resolved.source, Source::DevinDesktop(_)));
-        assert!(resolved.problem.is_some());
+        let devin = active_for(&store, Provider::Devin);
+        assert_eq!(devin.source, Source::Default);
+        assert!(devin.problem.is_none());
+        // No new Devin profile can be added.
+        let dir = root.join("devin-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(store.add(Provider::Devin, &dir, None, &devin).is_err());
+        // The old entry is written back untouched with any other change.
+        let dir = profile_dir(&root, "w", "opencode");
+        let active = active_for(&store, Provider::OpenCode);
+        store.add(Provider::OpenCode, &dir, None, &active).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["devin"]["profiles"][0]["kind"],
+            "desktop"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_cursor_profiles_load_are_ignored_and_kept() {
+        // Builds before the API key saved Cursor user-data folders.
+        let root = temp_dir("cursor");
+        std::fs::write(
+            root.join("accounts.json"),
+            br#"{"version":1,"providers":{"cursor":{"selected":"custom-0c","profiles":[{"id":"custom-0c","label":"Work","path":"/nowhere"}]}}}"#,
+        )
+        .unwrap();
+        let store = store(&root);
+        let cursor = active_for(&store, Provider::Cursor);
+        assert_eq!(cursor.source, Source::Default);
+        assert!(cursor.problem.is_none());
+        assert!(!has_profiles(Provider::Cursor));
+        let dir = root.join("cursor-data");
+        std::fs::create_dir_all(dir.join("User/globalStorage")).unwrap();
+        std::fs::write(dir.join("User/globalStorage/state.vscdb"), b"").unwrap();
+        assert!(store.add(Provider::Cursor, &dir, None, &cursor).is_err());
+        let dir = profile_dir(&root, "w", "opencode");
+        let active = active_for(&store, Provider::OpenCode);
+        store.add(Provider::OpenCode, &dir, None, &active).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(root.join("accounts.json")).unwrap()).unwrap();
+        assert_eq!(saved["providers"]["cursor"]["profiles"][0]["label"], "Work");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn claude_custom_profiles_pin_the_credentials_file() {
         let root = temp_dir("claude");
-        let dir = profile_dir(&root, "c", "claude", None);
+        let dir = profile_dir(&root, "c", "claude");
         let store = store(&root);
         let active = active_for(&store, Provider::Claude);
         let id = store
@@ -1308,8 +1346,8 @@ mod tests {
     #[test]
     fn a_failed_save_leaves_no_partial_state_and_cannot_resurface_later() {
         let root = temp_dir("txn");
-        let dir_a = profile_dir(&root, "a", "codex", None);
-        let dir_b = profile_dir(&root, "b", "codex", None);
+        let dir_a = profile_dir(&root, "a", "codex");
+        let dir_b = profile_dir(&root, "b", "codex");
         let mut store = store(&root);
         let active = active_for(&store, Provider::Codex);
         let id_a = custom_ids(
@@ -1437,28 +1475,28 @@ mod tests {
     #[test]
     fn the_unavailable_notice_follows_the_folder_without_changing_the_source() {
         let root = temp_dir("notice");
-        let dir = profile_dir(&root, "w", "gemini", None);
+        let dir = profile_dir(&root, "w", "opencode");
         let store = store(&root);
-        let active = active_for(&store, Provider::Gemini);
+        let active = active_for(&store, Provider::OpenCode);
         let id = custom_ids(
             &store
-                .add(Provider::Gemini, &dir, Some("Work"), &active)
+                .add(Provider::OpenCode, &dir, Some("Work"), &active)
                 .unwrap(),
         )
         .remove(0);
-        store.select(Provider::Gemini, &id, &active).unwrap();
-        let frozen = active_for(&store, Provider::Gemini);
+        store.select(Provider::OpenCode, &id, &active).unwrap();
+        let frozen = active_for(&store, Provider::OpenCode);
         assert!(store
-            .describe(Provider::Gemini, &frozen)
+            .describe(Provider::OpenCode, &frozen)
             .unavailable
             .is_none());
-        std::fs::remove_file(marker_path(&dir, "oauth_creds.json")).unwrap();
-        let info = store.describe(Provider::Gemini, &frozen);
+        std::fs::remove_file(marker_path(&dir, "auth.json")).unwrap();
+        let info = store.describe(Provider::OpenCode, &frozen);
         assert!(info.unavailable.is_some());
         assert_eq!(info.active_id, id);
-        std::fs::write(marker_path(&dir, "oauth_creds.json"), b"x").unwrap();
+        std::fs::write(marker_path(&dir, "auth.json"), b"x").unwrap();
         assert!(store
-            .describe(Provider::Gemini, &frozen)
+            .describe(Provider::OpenCode, &frozen)
             .unavailable
             .is_none());
         let _ = std::fs::remove_dir_all(root);

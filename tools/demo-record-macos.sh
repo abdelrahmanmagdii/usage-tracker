@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Record the real UsageBar menu-bar app on a GitHub-hosted macOS runner.
-# The app must already be built (src-tauri/target/release/bundle/macos/UsageBar.app).
+# The app must already be built with the demo feature
+# (`npm run tauri build -- --bundles app --features demo`), which puts it in
+# src-tauri/target/release/bundle/macos/UsageBar.app.
 # Launch is `--demo` / USAGEBAR_DEMO=1, so the meters are sample data.
 #
 # Usage: tools/demo-record-macos.sh [seconds]

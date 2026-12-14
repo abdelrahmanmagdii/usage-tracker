@@ -1,0 +1,32 @@
+{
+  "providers": [
+    {
+      "id": "codex",
+      "reads": [{ "read": "quota", "access": "own-program" }]
+    },
+    {
+      "id": "claude",
+      "reads": [{ "read": "quota", "access": "own-program" }]
+    },
+    {
+      "id": "cursor",
+      "reads": [{ "read": "quota", "access": "unofficial" }],
+      "offByDefault": true,
+      "offNote": "Off by default. Needs a personal API key from the Cursor (Grok Build) dashboard. UsageBar trades it for a short-lived token and asks Cursor's dashboard service for your usage, as T3 Code does. That service is not a documented API, so some account risk remains."
+    },
+    {
+      "id": "opencode",
+      "reads": [{ "read": "quota", "access": "documented-api" }]
+    },
+    {
+      "id": "devin",
+      "reads": [{ "read": "quota", "access": "own-program" }],
+      "offByDefault": true,
+      "offNote": "Off by default. Runs your own Devin CLI, then reads the quota it saves on this computer."
+    },
+    {
+      "id": "antigravity",
+      "reads": [{ "read": "quota", "access": "own-program" }]
+    }
+  ]
+}

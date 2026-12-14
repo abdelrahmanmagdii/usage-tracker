@@ -31,16 +31,14 @@ export function isOlderSnapshot(
 
 export function useProviderMeter({
   provider,
-  getCommand,
-  refreshCommand,
   event,
   preview,
   fallbackState = absentState,
   observeHistory = true,
 }: {
+  /** Provider id, passed to the backend's `get_provider_state` and
+   * `refresh_provider` commands. */
   provider: string;
-  getCommand: string;
-  refreshCommand: string;
   event: string;
   /** Sample data for `?preview` in Vite dev. Must be a stable reference. */
   preview: () => CodexBackendState;
@@ -53,8 +51,8 @@ export function useProviderMeter({
   const [state, setState] = useState<CodexBackendState>(initialState);
   const [refreshing, setRefreshing] = useState(false);
   const observedSignature = useRef("");
-  // Read synchronously by applyState: the initial `get_*_state` and the
-  // first `*://state` event race at startup, and a state updater would see
+  // Read synchronously by applyState: the initial `get_provider_state` and
+  // the first `*://state` event race at startup, and a state updater would see
   // the winner too late to keep its stale twin out of the history.
   const shownUpdatedAt = useRef<number | null | undefined>(undefined);
 
@@ -86,14 +84,14 @@ export function useProviderMeter({
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const next = await invoke<CodexBackendState>(refreshCommand);
+      const next = await invoke<CodexBackendState>("refresh_provider", { provider });
       applyState(next);
     } catch (error) {
       setState((current) => stateAfterRefreshFailure(current, error));
     } finally {
       setRefreshing(false);
     }
-  }, [refreshCommand, applyState]);
+  }, [provider, applyState]);
 
   useEffect(() => {
     let active = true;
@@ -107,7 +105,7 @@ export function useProviderMeter({
         active = false;
       };
     }
-    void invoke<CodexBackendState>(getCommand)
+    void invoke<CodexBackendState>("get_provider_state", { provider })
       .then((next) => {
         if (active) applyState(next);
       })
@@ -119,7 +117,7 @@ export function useProviderMeter({
       active = false;
       void unlistenPromise.then((off) => off());
     };
-  }, [event, getCommand, preview, fallbackState, applyState]);
+  }, [event, provider, preview, fallbackState, applyState]);
 
   return useMemo(() => {
     const { scopeId, sourceLabel, maskedIdentity } = accountContext(state.account);

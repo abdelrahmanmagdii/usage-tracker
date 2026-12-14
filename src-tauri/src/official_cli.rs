@@ -1,9 +1,12 @@
 //! Usage reports asked of the tools' own programs, the way T3 Code does it.
 //!
-//! Claude Code answers a `get_usage` request on its SDK control channel (the
-//! request the Agent SDK documents for usage meters) without running a model.
-//! The Antigravity CLI (1.5.22 and later) has `agy usage --json`, Google's
-//! read-only quota command that starts no conversation. UsageBar runs the
+//! Claude Code answers a `get_usage` control request in stream-json mode (the
+//! same one T3 Code sends) without running a model. The public Agent SDK
+//! reference documents the usage report this returns but does not name the
+//! request itself, so it may change without notice. The Antigravity CLI (1.5.22 and later) has `agy usage --json`, Google's
+//! read-only quota command that starts no conversation. The Devin CLI
+//! refreshes the account status it saves when its Agent Client Protocol
+//! server is sent `initialize`, which opens no session. UsageBar runs the
 //! copies the user installed, so each tool makes its own usual request with
 //! its own login. UsageBar never reads, sends or renews those logins.
 //!
@@ -397,6 +400,96 @@ fn usage_answer(message: &Value) -> Option<Result<ClaudeUsage, String>> {
     })
 }
 
+/// How long the Devin CLI gets to refresh its saved status. It took about a
+/// second when checked; a slow start or network gets the rest.
+const DEVIN_REFRESH_WAIT: Duration = Duration::from_secs(10);
+
+/// The one request sent to `devin acp`: the Agent Client Protocol handshake.
+/// It opens no session and sends no prompt.
+fn devin_initialize_request() -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "usagebar",
+                "title": "UsageBar",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+    .to_string()
+        + "\n"
+}
+
+/// Starts the user's own `devin acp` (Devin's Agent Client Protocol server)
+/// and sends only `initialize`, which makes the CLI refresh the account
+/// status it saves. Waits until `saved()` says a newer file is there, the CLI
+/// exits, or `DEVIN_REFRESH_WAIT` passes; then closes its input, which ends
+/// it, and kills it if it lingers. Nothing it says is read or answered. If
+/// UsageBar quits meanwhile, the closed pipe ends the CLI too.
+pub async fn devin_refresh(
+    exe: &Path,
+    work_dir: &Path,
+    saved: impl Fn() -> bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(work_dir).map_err(|error| error.to_string())?;
+    let mut command = hidden(exe);
+    command
+        .args(["acp", "--process-model", "in-process"])
+        .current_dir(work_dir)
+        .stdin(Stdio::piped())
+        // A mise shim for a missing tool would download it on every check.
+        .env("MISE_OFFLINE", "1");
+    let mut child = command
+        .spawn()
+        .map_err(|_| "The Devin CLI could not be started".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("The Devin CLI has no input pipe")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("The Devin CLI has no output pipe")?;
+
+    let wait = async {
+        stdin
+            .write_all(devin_initialize_request().as_bytes())
+            .await
+            .map_err(|_| "The Devin CLI did not accept the request".to_owned())?;
+        stdin.flush().await.map_err(|error| error.to_string())?;
+        let deadline = tokio::time::Instant::now() + DEVIN_REFRESH_WAIT;
+        while !saved() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    };
+    // Read and dropped, so the CLI never blocks on a full pipe.
+    let mut sink = tokio::io::sink();
+    let drain = tokio::io::copy(&mut stdout, &mut sink);
+    let result = tokio::select! {
+        result = wait => result,
+        // The CLI exited on its own.
+        _ = drain => Ok(()),
+    };
+    drop(stdin);
+    drop(stdout);
+    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    result
+}
+
 /// The `agy` command, without variables that would switch it to another
 /// login or let it update itself.
 fn agy_command(exe: &Path) -> Command {
@@ -681,5 +774,17 @@ pub(crate) mod tests {
         assert!(usage.rate_limits.get("five_hour").is_some());
         assert!(usage.plan.is_some());
         assert!(usage.email.is_some());
+    }
+
+    #[test]
+    fn devin_is_sent_only_the_initialize_handshake() {
+        let request = devin_initialize_request();
+        assert!(request.ends_with('\n'));
+        assert_eq!(request.lines().count(), 1);
+        let value: Value = serde_json::from_str(request.trim()).unwrap();
+        assert_eq!(value["method"], "initialize");
+        assert_eq!(value["params"]["clientInfo"]["name"], "usagebar");
+        assert_eq!(value["params"]["clientCapabilities"]["terminal"], false);
+        assert!(!request.contains("session"));
     }
 }

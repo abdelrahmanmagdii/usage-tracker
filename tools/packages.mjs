@@ -16,7 +16,8 @@ import path from "node:path";
 export const REPO_URL = "https://github.com/abdelrahmanmagdii/usage-tracker";
 export const WINGET_ID = "AbdelrahmanAmer.UsageBar";
 export const WINGET_SCHEMA = "1.6.0";
-const CASK_FILES = ["Casks/usagebar.rb", "homebrew-tap/Casks/usagebar.rb"];
+// The repository root is the tap, so this is the only cask.
+const CASK_FILES = ["Casks/usagebar.rb"];
 const SEGMENT = "(0|[1-9]\\d*)";
 const STABLE = new RegExp(`^${SEGMENT}\\.${SEGMENT}\\.${SEGMENT}$`);
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

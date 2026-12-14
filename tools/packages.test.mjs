@@ -175,21 +175,18 @@ test("a cask is pinned after publication, idempotently, never backwards", () => 
   assert.match(pinCask(CASK.replace(/"a{64}"/, ":no_check"), "0.2.5", next), /sha256 "b{64}"/);
 });
 
-test("both cask files are updated together or not at all", () => {
+test("the cask is pinned once and never downgraded", () => {
   const root = scratch();
   try {
-    for (const file of ["Casks/usagebar.rb", "homebrew-tap/Casks/usagebar.rb"]) {
-      mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
-      cpSync(path.join(repo, file), path.join(root, file));
-    }
+    const file = "Casks/usagebar.rb";
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    cpSync(path.join(repo, file), path.join(root, file));
     const dmg = path.join(root, "UsageBar_9.9.9_universal.dmg");
     writeFileSync(dmg, "dmg bytes");
-    assert.equal(updateCasks("9.9.9", dmg, root), 2);
+    assert.equal(updateCasks("9.9.9", dmg, root), 1);
     assert.equal(updateCasks("9.9.9", dmg, root), 0);
-    for (const file of ["Casks/usagebar.rb", "homebrew-tap/Casks/usagebar.rb"]) {
-      const text = readFileSync(path.join(root, file), "utf8");
-      assert.ok(text.includes(`sha256 "${sha("dmg bytes")}"`));
-    }
+    const text = readFileSync(path.join(root, file), "utf8");
+    assert.ok(text.includes(`sha256 "${sha("dmg bytes")}"`));
     const older = path.join(root, "UsageBar_0.1.0_universal.dmg");
     writeFileSync(older, "old");
     assert.throws(() => updateCasks("0.1.0", older, root), /downgrade/);
@@ -199,17 +196,14 @@ test("both cask files are updated together or not at all", () => {
   }
 });
 
-test("the repository casks are a valid, identical, pinned release", () => {
-  const texts = ["Casks/usagebar.rb", "homebrew-tap/Casks/usagebar.rb"].map((file) =>
-    readFileSync(path.join(repo, file), "utf8").replace(/\r\n/g, "\n"),
-  );
-  assert.equal(texts[0], texts[1]);
-  const version = /^\s*version "([^"]+)"/m.exec(texts[0])?.[1];
+test("the repository cask is a valid, pinned release", () => {
+  const text = readFileSync(path.join(repo, "Casks/usagebar.rb"), "utf8").replace(/\r\n/g, "\n");
+  const version = /^\s*version "([^"]+)"/m.exec(text)?.[1];
   assert.ok(version);
   compareVersions(version, "0.0.0");
-  const pinned = /^\s*sha256 "([0-9a-f]{64})"/m.exec(texts[0])?.[1];
+  const pinned = /^\s*sha256 "([0-9a-f]{64})"/m.exec(text)?.[1];
   assert.ok(pinned, "the cask pins a real digest");
-  assert.doesNotMatch(texts[0], /:no_check|auto_updates/);
+  assert.doesNotMatch(text, /:no_check|auto_updates/);
   if (version === "0.2.5") {
     assert.equal(pinned, "ffa8f8796f118922480a5753908376e2da67f34a996e065e03a14dfcbaf7ace1");
   }

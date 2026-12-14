@@ -19,7 +19,6 @@ pub const PROVIDER_CURSOR: &str = "cursor";
 pub const PROVIDER_OPENCODE: &str = "opencode";
 pub const PROVIDER_DEVIN: &str = "devin";
 pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
-pub const PROVIDER_GEMINI: &str = "gemini";
 
 fn bool_true() -> bool {
     true
@@ -142,14 +141,13 @@ impl Default for AppPrefs {
     }
 }
 
-/// Off until turned on in Settings: these meters can only read quota by sending
-/// the tool's own stored login to an unofficial endpoint, which the vendor's
-/// terms forbid (Gemini CLI) or may forbid (Cursor, Devin).
-const OPT_IN: [&str; 3] = [PROVIDER_GEMINI, PROVIDER_CURSOR, PROVIDER_DEVIN];
-
+/// Tools marked `offByDefault` in `providers.json` are off until turned on in
+/// Settings: every tool whose quota read uses an unofficial endpoint (Cursor,
+/// with the API key the user saves), and Devin, whose read starts the user's
+/// own CLI.
 fn default_pref(id: &str) -> ProviderPref {
     ProviderPref {
-        visible: !OPT_IN.contains(&id),
+        visible: !crate::access::opt_in(id),
         ..ProviderPref::default()
     }
 }
@@ -171,13 +169,22 @@ impl AppPrefs {
     }
 
     pub fn set_visible(&mut self, id: &str, visible: bool) {
-        self.providers.entry(id.to_owned()).or_default().visible = visible;
+        self.entry(id).visible = visible;
         self.prune_default(id);
     }
 
     pub fn set_tray_window(&mut self, id: &str, window: String) {
-        self.providers.entry(id.to_owned()).or_default().tray_window = window;
+        self.entry(id).tray_window = window;
         self.prune_default(id);
+    }
+
+    /// A missing entry starts from the tool's own default, not
+    /// `ProviderPref::default()`: that one is visible, so storing any other
+    /// field for an opt-in tool would switch it on.
+    fn entry(&mut self, id: &str) -> &mut ProviderPref {
+        self.providers
+            .entry(id.to_owned())
+            .or_insert_with(|| default_pref(id))
     }
 
     /// Thresholds as the alert engine wants them: descending, so a jump that
@@ -354,14 +361,46 @@ mod tests {
         let mut prefs = AppPrefs::default();
         assert!(!prefs.is_visible(PROVIDER_CURSOR));
         assert!(!prefs.is_visible(PROVIDER_DEVIN));
-        assert!(!prefs.is_visible(PROVIDER_GEMINI));
-        prefs.set_visible(PROVIDER_GEMINI, true);
+        prefs.set_visible(PROVIDER_DEVIN, true);
         let encoded = serde_json::to_string(&prefs).unwrap();
-        assert!(encoded.contains("gemini"));
+        assert!(encoded.contains("devin"));
         let mut reloaded: AppPrefs = serde_json::from_str(&encoded).unwrap();
-        assert!(reloaded.is_visible(PROVIDER_GEMINI));
-        reloaded.set_visible(PROVIDER_GEMINI, false);
-        assert!(!serde_json::to_string(&reloaded).unwrap().contains("gemini"));
+        assert!(reloaded.is_visible(PROVIDER_DEVIN));
+        reloaded.set_visible(PROVIDER_DEVIN, false);
+        assert!(!serde_json::to_string(&reloaded).unwrap().contains("devin"));
+    }
+
+    #[test]
+    fn a_file_with_the_retired_gemini_meter_still_loads() {
+        // Builds that still had the Gemini CLI meter stored its switch and
+        // menu-bar window like any other tool's.
+        let prefs = parse_prefs(
+            r#"{"combinedTray":false,"providers":{"gemini":{"trayWindow":"gemini-pro:primary"},"opencode":{"visible":false}}}"#,
+        )
+        .expect("prefs");
+        assert!(!prefs.combined_tray);
+        assert!(!prefs.is_visible(PROVIDER_OPENCODE));
+        assert!(prefs.is_visible(PROVIDER_CODEX));
+        assert!(!prefs.is_visible(PROVIDER_CURSOR));
+    }
+
+    #[test]
+    fn choosing_a_tray_window_leaves_an_opt_in_tool_off() {
+        let mut prefs = AppPrefs::default();
+        prefs.set_tray_window(PROVIDER_CURSOR, "requests:primary".to_owned());
+        assert!(!prefs.is_visible(PROVIDER_CURSOR));
+        assert_eq!(prefs.tray_window(PROVIDER_CURSOR), "requests:primary");
+        let reloaded: AppPrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(!reloaded.is_visible(PROVIDER_CURSOR));
+
+        // Back to auto, the entry equals the default again and is dropped.
+        prefs.set_tray_window(PROVIDER_CURSOR, TRAY_WINDOW_AUTO.to_owned());
+        assert!(!prefs.providers.contains_key(PROVIDER_CURSOR));
+
+        // A default-on tool keeps its default too.
+        prefs.set_tray_window(PROVIDER_OPENCODE, "rolling:primary".to_owned());
+        assert!(prefs.is_visible(PROVIDER_OPENCODE));
     }
 
     #[test]

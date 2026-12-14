@@ -5,7 +5,6 @@ import {
   useClaudeMeter,
   useCursorMeter,
   useDevinMeter,
-  useGeminiMeter,
   useOpenCodeMeter,
   type MeterId,
 } from "./useClaudeMeter";
@@ -25,9 +24,8 @@ export function useProviderMeters(): ProviderMeters {
   const opencode = useOpenCodeMeter();
   const devin = useDevinMeter();
   const antigravity = useAntigravityMeter();
-  const gemini = useGeminiMeter();
   return useMemo(
-    () => ({ codex, claude, cursor, opencode, devin, antigravity, gemini }),
-    [codex, claude, cursor, opencode, devin, antigravity, gemini],
+    () => ({ codex, claude, cursor, opencode, devin, antigravity }),
+    [codex, claude, cursor, opencode, devin, antigravity],
   );
 }

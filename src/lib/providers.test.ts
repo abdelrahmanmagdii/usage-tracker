@@ -8,11 +8,16 @@ import {
   normalizePrefs,
   onboardingStatus,
   providerChannels,
+  isOptIn,
+  isVisible,
+  quotaAccess,
   stateAfterRefreshFailure,
+  withTrayWindow,
   withVisible,
   type ProviderId,
 } from "./providers";
 import { deviceName } from "./platform";
+import accessFile from "../../src-tauri/providers.json";
 
 const providerById = (id: ProviderId) => PROVIDER_CATALOG.find((provider) => provider.id === id)!;
 
@@ -53,8 +58,8 @@ describe("missingProviders", () => {
       devin: { connection: "connected" },
       antigravity: { connection: "error" },
     });
-    // Cursor and Gemini CLI are off until turned on, so they are listed as turned off too.
-    expect(missing.map((item) => item.id)).toEqual(["claude", "cursor", "devin", "gemini"]);
+    // Cursor is off until turned on, so it is listed as turned off too.
+    expect(missing.map((item) => item.id)).toEqual(["claude", "cursor", "devin"]);
     expect(missing[0]?.detail).toMatch(/Claude Code/);
     expect(missing[1]?.detail).toMatch(/Settings/);
   });
@@ -63,11 +68,11 @@ describe("missingProviders", () => {
 describe("missingProviders with a backend note", () => {
   it("leads with the selected source's own diagnostic and keeps the setup step", () => {
     const missing = missingProviders(withVisible(DEFAULT_PREFS, "devin", true), {
-      devin: { connection: "cli_not_found", diagnostic: "Devin Desktop is not signed in for “Devin Desktop”" },
+      devin: { connection: "cli_not_found", diagnostic: "Devin CLI not found" },
     });
     const devin = missing.find((item) => item.id === "devin");
-    expect(devin?.detail.startsWith("Devin Desktop is not signed in for “Devin Desktop”. ")).toBe(true);
-    expect(devin?.detail).toContain("Settings › Accounts");
+    expect(devin?.detail.startsWith("Devin CLI not found. ")).toBe(true);
+    expect(devin?.detail).toContain("devin auth login");
   });
 });
 
@@ -76,11 +81,27 @@ describe("PROVIDER_CATALOG", () => {
     expect(PROVIDER_CATALOG.map((provider) => provider.id)).toEqual([...PROVIDER_IDS]);
   });
 
+  it("takes opt-in and its note from the access file the backend reads", () => {
+    const access = (accessFile as { providers: { id: string }[] }).providers.map((entry) => entry.id);
+    expect(access).toEqual([...PROVIDER_IDS]);
+    expect(PROVIDER_IDS.filter(isOptIn)).toEqual(["cursor", "devin"]);
+    for (const provider of PROVIDER_CATALOG) {
+      expect(Boolean(provider.offNote)).toBe(isOptIn(provider.id));
+      // A tool whose quota read is unofficial is never on by default.
+      if (quotaAccess(provider.id) === "unofficial") expect(isOptIn(provider.id)).toBe(true);
+    }
+    expect(quotaAccess("devin")).toBe("own-program");
+    expect(providerById("devin").offNote).not.toMatch(/ban/i);
+    expect(providerById("cursor").offNote).toMatch(/API key/);
+    expect(providerById("cursor").offNote).toMatch(/account risk/);
+    expect(isVisible(DEFAULT_PREFS, "cursor")).toBe(false);
+    expect(isVisible(DEFAULT_PREFS, "opencode")).toBe(true);
+  });
+
   it("gives every section a glyph of its own", () => {
     const icons = PROVIDER_CATALOG.flatMap((provider) => (provider.icon ? [provider.icon] : []));
     expect(icons).toHaveLength(PROVIDER_IDS.length - 1);
     expect(new Set(icons).size).toBe(icons.length);
-    expect(providerById("gemini").icon).not.toBe(providerById("antigravity").icon);
   });
 
   it("has a signed-out hint for every tool that renders through ProviderSection", () => {
@@ -91,18 +112,13 @@ describe("PROVIDER_CATALOG", () => {
   });
 
   it("names the device instead of assuming a Mac", () => {
-    expect(PROVIDER_SETUP.cursor).toBe(`Sign in through the Cursor app on this ${deviceName}.`);
     expect(PROVIDER_SETUP.devin).toContain(`on this ${deviceName}`);
   });
 });
 
 describe("providerChannels", () => {
-  it("follows the backend's command and event names", () => {
-    expect(providerChannels("opencode")).toEqual({
-      getCommand: "get_opencode_state",
-      refreshCommand: "refresh_opencode",
-      event: "opencode://state",
-    });
+  it("follows the backend's event names", () => {
+    expect(providerChannels("opencode")).toEqual({ event: "opencode://state" });
   });
 });
 
@@ -120,16 +136,32 @@ describe("onboardingStatus", () => {
     const cursor = providerById("cursor");
     expect(onboardingStatus(cursor, { connection: "connected" })).toEqual({
       connected: true,
-      detail: "Reading the login kept by the Cursor app",
+      detail: "Reading usage with your Cursor API key",
       action: "Retry",
     });
     expect(onboardingStatus(cursor, { connection: "error", diagnostic: "Quota API returned 403" })?.detail).toBe(
       "Quota API returned 403",
     );
     expect(onboardingStatus(cursor, { connection: "not_authenticated" })?.detail).toBe(
-      "Sign in through the Cursor app",
+      "Add a Cursor API key in Settings",
     );
     expect(onboardingStatus(providerById("claude"), { connection: "disconnected" })?.action).toBe("Connect");
+  });
+});
+
+describe("withTrayWindow", () => {
+  it("leaves an opt-in tool off when it had no entry yet", () => {
+    const prefs = withTrayWindow(DEFAULT_PREFS, "cursor", "requests:primary");
+    expect(isVisible(prefs, "cursor")).toBe(false);
+    expect(prefs.providers.cursor).toEqual({ visible: false, trayWindow: "requests:primary" });
+  });
+
+  it("keeps the stored visibility of a tool that has an entry", () => {
+    const on = withTrayWindow(withVisible(DEFAULT_PREFS, "devin", true), "devin", "daily:primary");
+    expect(isVisible(on, "devin")).toBe(true);
+    const opencode = withTrayWindow(DEFAULT_PREFS, "opencode", "rolling:primary");
+    expect(isVisible(opencode, "opencode")).toBe(true);
+    expect(opencode.providers.opencode).toEqual({ trayWindow: "rolling:primary" });
   });
 });
 
@@ -138,5 +170,11 @@ describe("normalizePrefs", () => {
     expect(normalizePrefs({ usageAlerts: true }).paceAlerts).toBe(true);
     expect(normalizePrefs(null).paceAlerts).toBe(true);
     expect(normalizePrefs({ paceAlerts: false }).paceAlerts).toBe(false);
+  });
+
+  it("ignores the entry an older build saved for the retired Gemini CLI meter", () => {
+    const prefs = normalizePrefs({ providers: { gemini: { visible: true, trayWindow: "gemini-pro:primary" } } });
+    expect(missingProviders(prefs, {}).map((item) => item.id)).toEqual(["cursor", "devin"]);
+    expect(PROVIDER_CATALOG.some((provider) => (provider.id as string) === "gemini")).toBe(false);
   });
 });

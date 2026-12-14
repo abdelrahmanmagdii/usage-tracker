@@ -19,7 +19,7 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::UpdaterExt;
 
 /// The first check waits until launch settles — startup is already busy
-/// finding CLIs, reading keychains, and painting the tray.
+/// finding CLIs, running the first checks, and painting the tray.
 const FIRST_CHECK_SECS: u64 = 45;
 const CHECK_EVERY_SECS: u64 = 6 * 60 * 60;
 /// How often the background loop compares the wall clock with the last

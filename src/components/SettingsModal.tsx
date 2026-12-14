@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { BellRing, Check, Settings2, X } from "lucide-react";
@@ -24,22 +24,24 @@ import {
 import { deviceName, isWindows, notificationSettings, trayName } from "../lib/platform";
 import { useDialogFocus } from "./useDialogFocus";
 import { AccountSettings } from "./AccountSettings";
+import { CursorKeySetting } from "./CursorKeySetting";
 
-/** Optional live updates: Connect puts UsageBar in a tool's status line, and
- * Disconnect puts back the status line the user had before. */
+/** Optional live updates: Connect puts UsageBar in a tool's status line (the
+ * tool's user refresh does that), and Disconnect puts back the status line
+ * the user had before. */
 function StatusLineSetting({
   tool,
-  connectCommand,
+  provider,
   disconnectCommand,
 }: {
   tool: string;
-  connectCommand: string;
+  provider: ProviderId;
   disconnectCommand: string;
 }) {
   const [note, setNote] = useState<string | null>(null);
-  const run = (command: string, done: string, failed: string) => {
+  const run = (command: string, args: Record<string, unknown> | undefined, done: string, failed: string) => {
     if (!inTauri()) return;
-    void invoke(command).then(
+    void invoke(command, args).then(
       () => setNote(done),
       (reason) => setNote(typeof reason === "string" && reason ? reason : failed),
     );
@@ -54,13 +56,17 @@ function StatusLineSetting({
       <div className="setting-actions">
         <button
           className="secondary-button"
-          onClick={() => run(connectCommand, `Connected to ${tool}'s status line.`, "Could not connect.")}
+          onClick={() =>
+            run("refresh_provider", { provider }, `Connected to ${tool}'s status line.`, "Could not connect.")
+          }
         >
           Connect
         </button>
         <button
           className="secondary-button"
-          onClick={() => run(disconnectCommand, `Disconnected from ${tool}'s status line.`, "Could not disconnect.")}
+          onClick={() =>
+            run(disconnectCommand, undefined, `Disconnected from ${tool}'s status line.`, "Could not disconnect.")
+          }
         >
           Disconnect
         </button>
@@ -107,10 +113,6 @@ const PREVIEW_WINDOWS: TrayWindows = {
     { id: "gemini-weekly:secondary", label: "Gemini weekly", usedPercent: 42 },
     { id: "3p-5h:primary", label: "Claude and GPT 5-hour", usedPercent: 8 },
     { id: "3p-weekly:secondary", label: "Claude and GPT weekly", usedPercent: 27 },
-  ],
-  gemini: [
-    { id: "pro:primary", label: "Pro models", usedPercent: 38 },
-    { id: "flash:secondary", label: "Flash models", usedPercent: 12 },
   ],
 };
 
@@ -261,7 +263,7 @@ export function SettingsModal({
   const [prefs, setPrefs] = useState<AppPrefs>(DEFAULT_PREFS);
   const [windows, setWindows] = useState<TrayWindows>(() =>
     inTauri()
-      ? { codex: [], claude: [], cursor: [], opencode: [], devin: [], antigravity: [], gemini: [] }
+      ? { codex: [], claude: [], cursor: [], opencode: [], devin: [], antigravity: [] }
       : PREVIEW_WINDOWS,
   );
   const [autostart, setAutostart] = useState(false);
@@ -437,16 +439,20 @@ export function SettingsModal({
               const detail = on
                 ? found
                   ? `Shown in the popover and ${trayName}.`
-                  : `On — looking for a login on this ${deviceName}.`
-                : tool.optInWarning ?? "Hidden. Turn on to track this tool.";
+                  : tool.id === "cursor"
+                    ? "On. Reads usage with the API key below."
+                    : `On — looking for a login on this ${deviceName}.`
+                : tool.offNote ?? "Hidden. Turn on to track this tool.";
               return (
-                <Toggle
-                  key={tool.id}
-                  label={tool.label}
-                  detail={detail}
-                  checked={on}
-                  onChange={(next) => setToolVisible(tool.id, next)}
-                />
+                <Fragment key={tool.id}>
+                  <Toggle
+                    label={tool.label}
+                    detail={detail}
+                    checked={on}
+                    onChange={(next) => setToolVisible(tool.id, next)}
+                  />
+                  {tool.id === "cursor" && on ? <CursorKeySetting /> : null}
+                </Fragment>
               );
             })}
           </div>
@@ -456,14 +462,14 @@ export function SettingsModal({
           {isVisible(prefs, "claude") ? (
             <StatusLineSetting
               tool="Claude Code"
-              connectCommand="refresh_claude"
+              provider="claude"
               disconnectCommand="disconnect_claude_statusline"
             />
           ) : null}
           {isVisible(prefs, "antigravity") ? (
             <StatusLineSetting
               tool="Antigravity CLI"
-              connectCommand="refresh_antigravity"
+              provider="antigravity"
               disconnectCommand="disconnect_antigravity_statusline"
             />
           ) : null}

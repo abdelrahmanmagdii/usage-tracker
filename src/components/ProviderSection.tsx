@@ -1,13 +1,23 @@
 import type { ReactNode } from "react";
 import type { ProviderMeter } from "../hooks/useProviderMeter";
 import { QuotaSection } from "./QuotaSection";
+import { OverviewRow } from "./OverviewRow";
 import { Freshness } from "./Freshness";
 import { AccountChip } from "./AccountChip";
 import { useNow } from "../hooks/useNow";
 import { isRecord } from "../lib/rateLimits";
 import { describeAge, isLiveReading } from "../lib/time";
 import { retryLabel } from "../lib/providers";
+import type { BucketUrgency } from "../lib/urgency";
 import type { CodexBackendState } from "../types/codex";
+
+/** Set when several tools are on screen: the section folds into one row. */
+export type OverviewState = {
+  top: BucketUrgency | null;
+  live: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+};
 
 function planLabel(account: unknown): string | null {
   if (!isRecord(account) || typeof account.planType !== "string" || !account.planType) {
@@ -54,6 +64,7 @@ export function ProviderSection({
   now: pinnedNow,
   signedOutHint,
   dense = false,
+  overview,
 }: {
   id: string;
   label: string;
@@ -63,6 +74,7 @@ export function ProviderSection({
   now?: number;
   signedOutHint: string;
   dense?: boolean;
+  overview?: OverviewState;
 }) {
   const ticking = useNow();
   const now = pinnedNow ?? ticking;
@@ -70,15 +82,15 @@ export function ProviderSection({
   if (state.connection === "cli_not_found" || state.connection === "starting") return null;
 
   const plan = planLabel(state.account);
-  return (
-    <section className="provider-block" data-provider={id} aria-labelledby={`${id}-heading`}>
-      <div className="section-label provider-label">
-        {icon}
-        <span id={`${id}-heading`}>{label}</span>
-        {plan ? <span className="provider-plan">{plan}</span> : null}
-        <AccountChip sourceLabel={meter.sourceLabel} maskedIdentity={meter.maskedIdentity} />
-        {state.connection === "connected" ? <Freshness updatedAt={state.updatedAt} now={now} /> : null}
-      </div>
+  const meta = (
+    <>
+      {plan ? <span className="provider-plan">{plan}</span> : null}
+      <AccountChip sourceLabel={meter.sourceLabel} maskedIdentity={meter.maskedIdentity} />
+      {state.connection === "connected" ? <Freshness updatedAt={state.updatedAt} now={now} /> : null}
+    </>
+  );
+  const content = (
+    <>
       {buckets.length ? (
         <div className="quota-list provider-quota-list">
           {buckets.map((bucket) => (
@@ -103,6 +115,41 @@ export function ProviderSection({
           </button>
         </div>
       ) : null}
+    </>
+  );
+
+  if (overview) {
+    return (
+      <section className="provider-block is-overview" data-provider={id} aria-label={label}>
+        <OverviewRow
+          id={id}
+          label={label}
+          icon={icon}
+          state={state}
+          buckets={buckets}
+          top={overview.top}
+          live={overview.live}
+          expanded={overview.expanded}
+          onToggle={overview.onToggle}
+        />
+        {overview.expanded ? (
+          <div id={`${id}-overview-body`} className="overview-body">
+            <div className="section-label provider-meta">{meta}</div>
+            {content}
+          </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  return (
+    <section className="provider-block" data-provider={id} aria-labelledby={`${id}-heading`}>
+      <div className="section-label provider-label">
+        {icon}
+        <span id={`${id}-heading`}>{label}</span>
+        {meta}
+      </div>
+      {content}
     </section>
   );
 }

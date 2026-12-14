@@ -52,7 +52,6 @@
   --provider-opencode: #4f46e5;
   --provider-devin: #c07418;
   --provider-antigravity: #3f80ee;
-  --provider-gemini: #c85ac0;
 
   /* Window */
   --shell-bg:
@@ -180,7 +179,6 @@
     --provider-opencode: #9a95ff;
     --provider-devin: #eba04c;
     --provider-antigravity: #7aa8ff;
-    --provider-gemini: #e584dd;
 
     --shell-bg:
       radial-gradient(circle at 94% 3%, rgba(125, 104, 246, .17), transparent 37%),
@@ -297,6 +295,10 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
   height: 100%;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  /* Without this the one implicit column grows to the widest no-wrap text
+     (a long "LEFT · PROVIDER · MODEL" label), pushing every row past the
+     fixed-width window so its right side is clipped. */
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border-radius: var(--radius-window);
   background: var(--shell-bg);
@@ -371,9 +373,9 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .available-value strong { font: 720 27px/.9 var(--font-ui); letter-spacing: -.065em; }
 .available-value span { margin-left: 2px; color: color-mix(in srgb, var(--tone) var(--tone-ink), var(--text)); font: 680 9px/1 var(--font-ui); }
 .status-copy { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.status-eyebrow { display: flex; align-items: center; gap: 5px; color: var(--text-tertiary); font: 680 8px/1 var(--font-ui); letter-spacing: .075em; text-transform: uppercase; white-space: nowrap; }
-.status-eyebrow i { width: 5px; height: 5px; border-radius: 50%; background: var(--tone); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 11%, transparent), 0 0 9px color-mix(in srgb, var(--tone) 42%, transparent); }
-.status-copy > strong { display: flex; align-items: center; gap: 5px; color: var(--text); font: 630 11px/14px var(--font-ui); white-space: nowrap; }
+.status-eyebrow { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--text-tertiary); font: 680 8px/1 var(--font-ui); letter-spacing: .075em; text-transform: uppercase; white-space: nowrap; }
+.status-eyebrow i { display: inline-block; vertical-align: 1px; margin-right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--tone); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 11%, transparent), 0 0 9px color-mix(in srgb, var(--tone) 42%, transparent); }
+.status-copy > strong { min-width: 0; overflow: hidden; display: flex; align-items: center; gap: 5px; color: var(--text); font: 630 11px/14px var(--font-ui); white-space: nowrap; }
 .status-copy > strong svg { color: var(--tone); }
 .status-summary--connection { min-width: 138px; }
 .connection-orb { flex: none; width: 30px; height: 30px; border-radius: 50%; background: var(--orb-neutral); box-shadow: var(--orb-neutral-shadow); }
@@ -455,6 +457,8 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .switch-track i { display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--knob); box-shadow: var(--knob-shadow); transition: transform 160ms cubic-bezier(.2,.8,.2,1); }
 .setting-toggle.is-on .switch-track { background: var(--switch-on); }
 .setting-toggle.is-on .switch-track i { transform: translateX(14px); }
+/* The Cursor API key field sits under the Cursor row, set off from the next row. */
+.cursor-key { margin: 3px 0 12px; }
 .settings-guide { width: 100%; margin-top: 2px; }
 .layout-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .layout-option { position: relative; padding: 10px 11px; text-align: left; border: 1px solid var(--hairline); border-radius: 11px; background: var(--control); transition: background 140ms ease, border-color 140ms ease, color 140ms ease; }
@@ -553,7 +557,6 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .provider-block[data-provider="opencode"] { --provider-accent: var(--provider-opencode); }
 .provider-block[data-provider="devin"] { --provider-accent: var(--provider-devin); }
 .provider-block[data-provider="antigravity"] { --provider-accent: var(--provider-antigravity); }
-.provider-block[data-provider="gemini"] { --provider-accent: var(--provider-gemini); }
 .missing-providers { margin: 14px 14px 12px; padding: 10px 12px 11px; border: 1px solid var(--hairline-soft); border-radius: 14px; background: var(--control); }
 .missing-providers summary { cursor: pointer; color: var(--text-secondary); font: 650 11.5px/16px var(--font-ui); list-style: none; }
 .missing-providers summary::-webkit-details-marker { display: none; }
@@ -682,3 +685,50 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); o
 .account-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .account-actions .primary-button { flex: 1 1 100%; min-width: 0; }
 .account-actions .secondary-button, .accounts-panel > .secondary-button { min-width: 0; }
+
+/* ── Overview: one row per tool when several are on screen ── */
+.provider-block[data-provider="codex"] { --provider-accent: var(--accent); }
+.provider-block.is-overview { margin: 0; padding: 9px 14px 0; border-top: none; }
+.provider-block.is-overview:last-of-type { padding-bottom: 4px; }
+.overview-row {
+  --tone: var(--provider-accent);
+  width: 100%;
+  padding: 11px 11px 11px 13px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto 14px;
+  grid-template-areas: "name bars value chevron" "detail bars value chevron";
+  column-gap: 10px;
+  row-gap: 4px;
+  align-items: center;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.overview-row:hover { border-color: color-mix(in srgb, var(--provider-accent) 34%, var(--tile-border)); }
+.overview-row.tone-warning { --tone: var(--warning); }
+.overview-row.tone-danger { --tone: var(--danger); }
+.overview-name { grid-area: name; min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--text); font: 640 10px/14px var(--font-mono); letter-spacing: .1em; text-transform: uppercase; }
+.overview-name svg { flex: none; color: var(--provider-accent); }
+.overview-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-detail { grid-area: detail; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font: 500 10.5px/14px var(--font-ui); }
+.overview-row.tone-danger .overview-detail, .overview-row.tone-warning .overview-detail { color: color-mix(in srgb, var(--tone) var(--tone-ink), var(--text)); }
+.overview-row.is-pacing .overview-detail { color: color-mix(in srgb, var(--warning) var(--tone-ink), var(--text)); }
+.overview-bars { grid-area: bars; width: 38px; display: grid; gap: 3px; }
+.overview-bars i { --tone: var(--provider-accent); position: relative; display: block; height: 4px; overflow: hidden; border-radius: 999px; background: var(--track); }
+.overview-bars i.tone-warning { --tone: var(--warning); }
+.overview-bars i.tone-danger { --tone: var(--danger); }
+.overview-bars i::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--tone); transform: scaleX(var(--progress)); transform-origin: left; }
+.overview-value { grid-area: value; min-width: 58px; text-align: right; color: color-mix(in srgb, var(--tone) var(--tone-ink), var(--text)); font: 600 10px/1 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.overview-value strong { color: var(--tone); font: 700 21px/1 var(--font-ui); letter-spacing: -.04em; }
+.overview-value em { color: var(--text-tertiary); font: 600 10.5px/14px var(--font-ui); font-style: normal; }
+.overview-row.is-stale .overview-value strong, .overview-row.is-stale .overview-bars { opacity: .55; }
+.overview-chevron { grid-area: chevron; color: var(--text-tertiary); transition: transform 160ms ease; }
+.overview-row.is-expanded .overview-chevron { transform: rotate(180deg); }
+.overview-body { padding-bottom: 6px; }
+.overview-body .quota-list { padding-left: 0; padding-right: 0; padding-top: 9px; }
+.overview-body .provider-note, .overview-body .tibo-watch { margin-left: 0; margin-right: 0; }
+.provider-meta { margin: 8px 2px 0; min-height: 14px; }
+.provider-meta:empty { display: none; }
+.provider-meta .provider-plan { margin-left: 0; }
+.provider-meta .account-chip { margin-left: 0; }
+.overview-body .reset-credit, .overview-body .usage-details { margin-left: 0; margin-right: 0; }
+.overview-body .state-panel { margin: 9px 0 0; min-height: 0; }

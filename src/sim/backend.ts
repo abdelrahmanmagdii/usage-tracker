@@ -11,6 +11,8 @@
 import type { SimClock } from "./clock";
 import { SIM_PROVIDERS, simScope, type SimModel, type SimProvider } from "./model";
 import { currentWindowSamples, projectedRunOut } from "../lib/history";
+import { CURSOR_KEYS_URL, INVALID_KEY_MESSAGE, isValidKey } from "../lib/cursorKey";
+import { isOptIn, type ProviderId } from "../lib/providers";
 import type { QuotaSnapshot } from "../types/codex";
 
 type Json = Record<string, unknown>;
@@ -49,7 +51,7 @@ export type TrayWindow = {
 
 const DEFAULT_THRESHOLDS = [80, 95];
 const MAX_ALERT_THRESHOLDS = 4;
-const TRAY_STALE_AFTER_SECS = 15 * 60;
+const TRAY_STALE_AFTER_SECS = 30 * 60;
 
 export function defaultPrefs(): SimPrefs {
   return {
@@ -82,7 +84,12 @@ export function serializePrefs(prefs: SimPrefs): Json {
     const entry: SimProviderPref = {};
     if (pref.visible === false) entry.visible = false;
     if (pref.trayWindow && pref.trayWindow !== "auto") entry.trayWindow = pref.trayWindow;
-    if (Object.keys(entry).length) providers[id] = entry;
+    // prefs.rs `prune_default`: an entry equal to the tool's own default is
+    // dropped. A tool that is off by default keeps its turned-on entry, which
+    // serde writes as `{}`; that empty entry is what says it is on.
+    const onByDefault = !isOptIn(id as ProviderId);
+    const isDefault = (pref.visible !== false) === onByDefault && !entry.trayWindow;
+    if (!isDefault) providers[id] = entry;
   }
   if (Object.keys(providers).length) out.providers = providers;
   return out;
@@ -290,6 +297,8 @@ export class SimBackend {
   /** The sample profile each tool reads: "default" (A) or "sample-b". */
   private readonly profile = new Map<SimProvider, string>();
   private readonly pace = new Map<string, SimPaceTracker>();
+  /** Whether a Cursor API key is "saved". Nothing real is stored. */
+  private cursorKeySaved = false;
   private timer = 0;
 
   constructor(private readonly options: BackendOptions) {
@@ -516,18 +525,18 @@ export class SimBackend {
   /** The command table. Returns `undefined` for commands it does not know. */
   async handle(cmd: string, args: Json): Promise<{ handled: boolean; value?: unknown }> {
     const ok = (value?: unknown) => ({ handled: true, value });
-    const stateMatch = /^(get|refresh)_([a-z]+)_state$|^refresh_([a-z]+)$/.exec(cmd);
-    if (stateMatch) {
-      const provider = (stateMatch[2] ?? stateMatch[3]) as SimProvider;
-      if ((SIM_PROVIDERS as readonly string[]).includes(provider)) {
-        if (cmd.startsWith("get_")) return ok(this.states.get(provider) ?? this.poll(provider, false));
+    switch (cmd) {
+      case "get_provider_state": {
+        const provider = this.providerArg(args);
+        return ok(this.states.get(provider) ?? this.poll(provider, false));
+      }
+      case "refresh_provider": {
+        const provider = this.providerArg(args);
         await this.latency();
         const { refreshError } = this.model.connection(provider, this.nowSecs());
         if (refreshError) throw refreshError;
         return ok(this.poll(provider, true));
       }
-    }
-    switch (cmd) {
       case "get_account_sources": {
         const provider = String(args.provider ?? "") as SimProvider;
         if (!(SIM_PROVIDERS as readonly string[]).includes(provider)) throw `Unknown provider: ${provider}`;
@@ -627,10 +636,21 @@ export class SimBackend {
         return ok(null);
       case "open_post_url": {
         const url = String(args.url ?? "");
-        const allowed = ["https://bsky.app/", "https://x.com/", "https://twitter.com/"].some((prefix) => url.startsWith(prefix));
-        if (!allowed || /\s/.test(url)) throw "Only reset post links can be opened.";
+        const allowed = ["https://bsky.app/", "https://x.com/", "https://twitter.com/", CURSOR_KEYS_URL].some((prefix) =>
+          url.startsWith(prefix),
+        );
+        if (!allowed || /\s/.test(url)) throw "Only reset post links and the Cursor key page can be opened.";
         return ok(null);
       }
+      case "cursor_api_key_status":
+        return ok({ saved: this.cursorKeySaved, fromEnvironment: false });
+      case "set_cursor_api_key":
+        if (!isValidKey(String(args.key ?? ""))) throw INVALID_KEY_MESSAGE;
+        this.cursorKeySaved = true;
+        return ok(null);
+      case "clear_cursor_api_key":
+        this.cursorKeySaved = false;
+        return ok(null);
       case "hide_window":
       case "show_dashboard":
       case "quit_app":

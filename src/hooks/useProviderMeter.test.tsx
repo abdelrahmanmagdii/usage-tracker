@@ -4,7 +4,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CodexBackendState } from "../types/codex";
 import { isOlderSnapshot, useProviderMeter } from "./useProviderMeter";
 import { useCodexMeter } from "./useCodexMeter";
-import { useGeminiMeter } from "./useClaudeMeter";
+import { useCursorMeter } from "./useClaudeMeter";
 
 const ipc = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -48,8 +48,6 @@ function scoped(state: CodexBackendState, scopeId: string): CodexBackendState {
 const preview = () => reading(1, 1);
 const options = {
   provider: "claude",
-  getCommand: "get_claude_state",
-  refreshCommand: "refresh_claude",
   event: "claude://state",
   preview,
 };
@@ -92,8 +90,10 @@ describe("useProviderMeter at startup", () => {
 
   it("keeps a newer event when the initial read resolves late", async () => {
     const initial = deferred<CodexBackendState>();
-    ipc.invoke.mockImplementation((command: string) =>
-      command === "get_claude_state" ? initial.promise : Promise.reject(new Error(command)),
+    ipc.invoke.mockImplementation((command: string, args?: { provider?: string }) =>
+      command === "get_provider_state" && args?.provider === "claude"
+        ? initial.promise
+        : Promise.reject(new Error(command)),
     );
     const { result } = renderHook(() => useProviderMeter(options));
     await flush();
@@ -170,7 +170,7 @@ describe("useProviderMeter at startup", () => {
 
 describe("useProviderMeter outside Tauri", () => {
   it("hides a tool that has no backend to read", async () => {
-    const { result } = renderHook(() => useGeminiMeter());
+    const { result } = renderHook(() => useCursorMeter());
     await flush();
     expect(result.current.state).toEqual({ connection: "cli_not_found" });
     expect(ipc.invoke).not.toHaveBeenCalled();
@@ -178,10 +178,10 @@ describe("useProviderMeter outside Tauri", () => {
 
   it("shows sample data with ?preview in dev", async () => {
     window.history.replaceState({}, "", "/?preview");
-    const { result } = renderHook(() => useGeminiMeter());
+    const { result } = renderHook(() => useCursorMeter());
     await flush();
     expect(result.current.state.connection).toBe("connected");
-    expect(result.current.buckets.map((bucket) => bucket.limitId)).toEqual(["gemini-pro", "gemini-flash"]);
+    expect(result.current.buckets.map((bucket) => bucket.limitId)).toEqual(["plan", "auto"]);
   });
 });
 
@@ -212,14 +212,14 @@ describe("useCodexMeter", () => {
     expect(history.observeBuckets).not.toHaveBeenCalled();
   });
 
-  it("talks to the Codex commands and event", async () => {
+  it("asks the shared commands for Codex and listens to its event", async () => {
     Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
     ipc.invoke.mockResolvedValue(reading(100, 10));
     const { result } = renderHook(() => useCodexMeter());
     await flush();
-    expect(ipc.invoke).toHaveBeenCalledWith("get_codex_state");
+    expect(ipc.invoke).toHaveBeenCalledWith("get_provider_state", { provider: "codex" });
     expect(ipc.handlers.has("codex://state")).toBe(true);
     await act(() => result.current.refresh());
-    expect(ipc.invoke).toHaveBeenCalledWith("refresh_codex");
+    expect(ipc.invoke).toHaveBeenCalledWith("refresh_provider", { provider: "codex" });
   });
 });

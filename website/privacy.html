@@ -31,31 +31,30 @@
     </div>
   </header>
   <main id="main" class="page">
-    <p class="kicker">5 November 2026</p>
+    <p class="kicker">11 December 2026</p>
     <h1>Privacy</h1>
     <p>UsageBar is a Mac menu bar app (with a Windows beta) I made. There’s no account with me. Your quota, credentials, and file paths don’t go to a UsageBar server — there isn’t one.</p>
     <section class="sec">
       <h2>What it reads on this Mac</h2>
       <p>To draw the meters it talks to tools you already installed:</p>
       <ul>
-        <li>Codex CLI over its local app server.</li>
+        <li>Codex from your own <code>codex app-server</code>, which UsageBar starts when it checks. No login is read.</li>
         <li>Claude Code from your own <code>claude</code> program, which reports usage when asked without running a model, and, if you connect it, from its status line. No login is read and UsageBar sends nothing.</li>
-        <li>Cursor (off unless you turn it on): its local login database, then Cursor’s usage API.</li>
-        <li>OpenCode Go’s <code>auth.json</code>, then OpenCode’s usage API.</li>
-        <li>Devin (off unless you turn it on): Devin CLI’s <code>~/.local/share/devin/credentials.toml</code> or, if you pick it in Settings, Devin Desktop’s local sign-in record, then Cognition’s usage API.</li>
+        <li>Cursor (off unless you turn it on): no Cursor login is read. You save a personal API key in Settings; UsageBar keeps it in one file only your account can read, sends it to Cursor to get a short-lived token, and sends that token to Cursor’s dashboard service for your usage, as T3 Code does. That service is not a documented API, so some account risk remains. To revoke, delete the key in the Cursor (Grok Build) dashboard and press Remove.</li>
+        <li>OpenCode Go: the key OpenCode saved in <code>auth.json</code>, sent to OpenCode’s documented usage endpoint.</li>
+        <li>Devin (off unless you turn it on): UsageBar starts your own Devin CLI’s protocol server for a moment (no session, no prompt) so it refreshes its saved quota, then reads that file: the plan and quota only, not the name or email beside them. Your Devin key is never read and UsageBar sends nothing.</li>
         <li>Antigravity from your own <code>agy</code> program, which reports quota through <code>agy usage</code> without starting a conversation, and, if you connect it, from its status line. No login or app token is read and UsageBar sends nothing.</li>
-        <li>Gemini CLI: not read any more. Use Antigravity for Gemini models.</li>
       </ul>
-      <p>In Settings you can point a tool at another independently signed-in folder. UsageBar saves only that folder’s path and a name you choose, reads the tool’s own login file there, and never copies or changes a login.</p>
+      <p>Background checks run about every 15 minutes and pause when you are away. In Settings you can point a tool at another independently signed-in folder. UsageBar saves only that folder’s path and a name you choose, and never copies or changes a login.</p>
       <p>Those companies process that traffic under their own policies. I don’t get a copy.</p>
     </section>
     <section class="sec">
       <h2>What’s stored here</h2>
-      <p>Preferences, the list of folders you saved as profiles (paths and names only), a short quota history kept per account under an opaque id and a masked identifier (used to notice surprise resets), and a Tibo Watch cache. All of that lives in the app’s container on your Mac.</p>
+      <p>Preferences, the list of folders you saved as profiles (paths and names only), a short quota history kept per account under an opaque id and a masked identifier (used to notice surprise resets), a Tibo Watch cache, and, if you save one, your Cursor API key in a file only your account can read. All of that lives in the app’s container on your Mac.</p>
     </section>
     <section class="sec">
       <h2>Network</h2>
-      <p>Provider usage endpoints; the reset-announcement feed (a public JSON file on GitHub, plus public Bluesky posts read through <code>public.api.bsky.app</code>); and, on the Mac, GitHub Releases to check for app updates. That’s it.</p>
+      <p>OpenCode’s usage endpoint, and Cursor’s if you turn it on (the programs UsageBar starts make their own requests); the reset-announcement feed (a public JSON file on GitHub, plus public Bluesky posts read through <code>public.api.bsky.app</code>); and, on the Mac, GitHub Releases to check for app updates. That’s it.</p>
     </section>
     <section class="sec">
       <h2>Kids</h2>

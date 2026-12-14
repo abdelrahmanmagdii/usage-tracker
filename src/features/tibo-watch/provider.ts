@@ -90,10 +90,10 @@ export class FeedResetEventProvider implements ResetEventProvider {
       return this.memoryCache;
     }
     try {
-      // The cache-busting query skips raw.githubusercontent's ~5-minute CDN
-      // cache, so a freshly committed event is visible on the next poll.
-      const separator = FEED_URL.includes("?") ? "&" : "?";
-      const response = await fetch(`${FEED_URL}${separator}t=${Date.now()}`, { cache: "no-store" });
+      // The plain URL, so every copy of the app shares raw.githubusercontent's
+      // CDN cache (about 5 minutes) instead of each poll reaching GitHub. The
+      // feed only changes hourly.
+      const response = await fetch(FEED_URL, { cache: "no-store" });
       if (!response.ok) throw new Error(`Feed returned HTTP ${response.status}`);
       const payload: unknown = await response.json();
       const raw = isRecord(payload) && Array.isArray(payload.events) ? payload.events : [];

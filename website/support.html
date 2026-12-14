@@ -37,12 +37,11 @@
       <h2>A meter is missing</h2>
       <ul>
         <li>Codex: official <code>codex</code> CLI, signed in, then Refresh.</li>
-        <li>Claude: <code>claude</code> CLI (the desktop app alone isn’t enough). Allow Keychain once.</li>
-        <li>Cursor: signed in through the Cursor app.</li>
+        <li>Claude: <code>claude</code> CLI, signed in (the desktop app alone isn’t enough). UsageBar asks it for usage; no Keychain prompt.</li>
+        <li>Cursor: off by default. Turn it on in Settings, create a personal API key at <a href="https://grok.com/dashboard/api-keys">grok.com/dashboard/api-keys</a> (User tab, “Sign in to the Grok Build CLI and SDK” permission) and save it there. Keys expire: when the meter says the key was not accepted, make a new one.</li>
         <li>OpenCode: <code>/connect</code>, pick OpenCode Go.</li>
-        <li>Devin: <code>devin auth login</code> for the CLI (the default), or sign in to Devin Desktop and choose it in Settings › Accounts.</li>
-        <li>Antigravity: open the Antigravity app and sign in. UsageBar reads quota while that app is running.</li>
-        <li>Gemini CLI: run <code>gemini</code> and sign in with a paid/Workspace Google account — personal accounts no longer get quota access.</li>
+        <li>Devin: off by default. Turn it on in Settings, install the Devin CLI and run <code>devin auth login</code>.</li>
+        <li>Antigravity: install the Antigravity CLI (<code>agy</code> 1.5.22 or newer) and sign in. The app does not need to be running.</li>
       </ul>
     </section>
     <section class="sec">

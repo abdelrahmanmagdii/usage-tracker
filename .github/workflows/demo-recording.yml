@@ -1,6 +1,7 @@
 # Records the real UsageBar app (menu bar on macOS, tray + floating meter on
-# Windows) with sample quotas. Demo mode is opt-in (`--demo` / USAGEBAR_DEMO=1)
-# and is off for every other launch. Run it from the Actions tab.
+# Windows) with sample quotas. Demo mode exists only in a build with the `demo`
+# cargo feature, which only this workflow turns on, and then only for a launch
+# with `--demo` / USAGEBAR_DEMO=1. Run it from the Actions tab.
 name: Demo recording
 
 on:
@@ -42,7 +43,7 @@ jobs:
       - name: ffmpeg for screen capture
         run: command -v ffmpeg >/dev/null || brew install ffmpeg
       # Updater artifacts need the release signing key, which this job does not have.
-      - run: npm run tauri build -- --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - run: npm run tauri build -- --bundles app --features demo --config '{"bundle":{"createUpdaterArtifacts":false}}'
       - name: Record menu bar
         shell: bash
         run: bash tools/demo-record-macos.sh "${{ github.event.inputs.seconds || 40 }}"
@@ -76,7 +77,7 @@ jobs:
           Expand-Archive $zip -DestinationPath "$env:TEMP\ffmpeg" -Force
           $bin = Get-ChildItem "$env:TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           echo "$($bin.DirectoryName)" >> $env:GITHUB_PATH
-      - run: npm run windows:build
+      - run: npm run windows:build -- --features demo
       - name: Record tray and dashboard
         shell: pwsh
         run: pwsh -File tools/demo-record-windows.ps1 -Seconds ${{ github.event.inputs.seconds || 40 }}

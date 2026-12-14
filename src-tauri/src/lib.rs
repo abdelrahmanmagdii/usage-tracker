@@ -1,3 +1,4 @@
+mod access;
 mod accounts;
 mod alerts;
 mod antigravity;
@@ -8,7 +9,7 @@ mod crashlog;
 mod cursor;
 mod demo;
 mod devin;
-mod gemini;
+mod meter_core;
 mod notifications;
 mod official_cli;
 mod opencode;
@@ -277,22 +278,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_codex_state,
-            commands::refresh_codex,
-            commands::get_claude_state,
-            commands::refresh_claude,
             commands::disconnect_claude_statusline,
             commands::disconnect_antigravity_statusline,
-            commands::get_cursor_state,
-            commands::refresh_cursor,
-            commands::get_opencode_state,
-            commands::refresh_opencode,
-            commands::get_devin_state,
-            commands::refresh_devin,
-            commands::get_antigravity_state,
-            commands::refresh_antigravity,
-            commands::get_gemini_state,
-            commands::refresh_gemini,
             commands::get_provider_state,
             commands::refresh_provider,
             commands::set_reset_incoming,
@@ -313,6 +300,9 @@ pub fn run() {
             notifications::request_notification_permission,
             notifications::post_usage_notification,
             commands::open_post_url,
+            commands::cursor_api_key_status,
+            commands::set_cursor_api_key,
+            commands::clear_cursor_api_key,
             commands::set_dense_layout,
             commands::set_usage_alert_thresholds,
             commands::set_combined_tray,

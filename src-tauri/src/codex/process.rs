@@ -33,6 +33,14 @@ const NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(300);
 /// take. A login profile that waits on something used to hold `start`, and
 /// with it every later reconnect, forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The App Server runs only for a check: it stays up this long after the
+/// last one, and this long after the popover closes, then exits.
+const WARM_SECS: u64 = 60;
+/// How often an idle App Server is looked at for shutting down.
+const IDLE_CHECK: Duration = Duration::from_secs(10);
+/// How long a closed App Server gets to exit on its own (and take any
+/// process it started with it) before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +97,10 @@ pub struct CodexManager {
     generation: Arc<AtomicU64>,
     /// Folds bursts of rate-limit notifications into one refresh at a time.
     notified_refresh: Arc<RefreshCoalescer>,
+    /// Unix seconds until which a running App Server is kept.
+    warm_until: Arc<AtomicU64>,
+    /// Whether a task is watching the App Server to stop it once idle.
+    idle_watch: Arc<AtomicBool>,
 }
 
 impl CodexManager {
@@ -105,7 +117,63 @@ impl CodexManager {
             shutting_down: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             notified_refresh: Arc::new(RefreshCoalescer::default()),
+            warm_until: Arc::new(AtomicU64::new(0)),
+            idle_watch: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    async fn running(&self) -> bool {
+        self.stdin.lock().await.is_some()
+    }
+
+    fn popover_visible(&self) -> bool {
+        self.app
+            .get_webview_window("main")
+            .and_then(|window| window.is_visible().ok())
+            .unwrap_or(false)
+    }
+
+    /// Keeps the App Server for `WARM_SECS` more, and makes sure something
+    /// stops it after that. While the popover is open it stays up, so the
+    /// numbers it pushes (`account/rateLimits/updated`) arrive at once.
+    fn keep_warm(&self) {
+        self.warm_until
+            .store(now_unix_seconds() + WARM_SECS, Ordering::SeqCst);
+        if self.idle_watch.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let manager = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_CHECK).await;
+                if manager.shutting_down.load(Ordering::Relaxed) {
+                    manager.idle_watch.store(false, Ordering::SeqCst);
+                    return;
+                }
+                if manager.popover_visible() {
+                    manager
+                        .warm_until
+                        .store(now_unix_seconds() + WARM_SECS, Ordering::SeqCst);
+                    continue;
+                }
+                if now_unix_seconds() < manager.warm_until.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // The same order `start` takes them in, so a check in flight
+                // finishes before its server goes.
+                let _start = manager.start_lock.lock().await;
+                let _refresh = manager.refresh_lock.lock().await;
+                if now_unix_seconds() < manager.warm_until.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // The numbers stay on screen; the next check starts it again.
+                manager.stop_child().await;
+                // Cleared under the locks: a check that starts a server after
+                // this arms a new watch.
+                manager.idle_watch.store(false, Ordering::SeqCst);
+                return;
+            }
+        });
     }
 
     pub async fn snapshot(&self) -> CodexState {
@@ -118,14 +186,19 @@ impl CodexManager {
             return Ok(self.snapshot().await);
         }
         let _guard = self.start_lock.lock().await;
-        if self.snapshot().await.connection == ConnectionState::Connected {
+        // Quitting: nothing may start a server that would outlive the app.
+        if self.shutting_down.load(Ordering::Relaxed) {
+            return Ok(self.snapshot().await);
+        }
+        let running = self.running().await;
+        if running && self.snapshot().await.connection == ConnectionState::Connected {
             return Ok(self.snapshot().await);
         }
         // An App Server that is still running (say, signed out) is reused
         // without flashing "Connecting…". If it stopped answering, it is
         // replaced below: the next watchdog tick would otherwise reach the
         // same hung pipe and leave the meter stuck on the old state.
-        if self.stdin.lock().await.is_some() {
+        if running {
             match self.refresh_data().await {
                 Ok(state) => return Ok(state),
                 Err(_) => self.stop_child().await,
@@ -138,7 +211,14 @@ impl CodexManager {
                 return Ok(self.snapshot().await);
             }
         };
-        self.set_connection(ConnectionState::Starting, None).await;
+        // A server started for a routine check leaves the last numbers (or
+        // the signed-out note) on screen instead of "Connecting…".
+        if !matches!(
+            self.snapshot().await.connection,
+            ConnectionState::Connected | ConnectionState::NotAuthenticated
+        ) {
+            self.set_connection(ConnectionState::Starting, None).await;
+        }
 
         let cli = match find_codex_cli().await {
             Ok(cli) => cli,
@@ -219,6 +299,7 @@ impl CodexManager {
             *self.child.lock().await = Some(child);
             generation
         };
+        self.keep_warm();
 
         self.spawn_stdout_reader(stdout, generation);
         self.spawn_stderr_reader(stderr);
@@ -260,7 +341,9 @@ impl CodexManager {
         if crate::demo::enabled() {
             return Ok(self.snapshot().await);
         }
-        if self.snapshot().await.connection == ConnectionState::Connected {
+        // A stopped (idle) server is simply started again; only one that is
+        // running and fails is treated as hung.
+        if self.running().await && self.snapshot().await.connection == ConnectionState::Connected {
             let generation = self.generation.load(Ordering::SeqCst);
             match self.refresh_data().await {
                 Ok(state) => Ok(state),
@@ -300,6 +383,7 @@ impl CodexManager {
             self.signed_out(message).await;
             return Ok(self.snapshot().await);
         }
+        self.keep_warm();
         let account = self
             .request("account/read", Some(json!({ "refreshToken": false })))
             .await?;
@@ -545,9 +629,14 @@ impl CodexManager {
             self.fail_pending("Codex App Server was restarted").await;
             self.child.lock().await.take()
         };
+        // Its input is closed above, which ends the App Server (and a
+        // launcher such as npm's `codex` takes its own child with it); one
+        // that lingers is killed.
         if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            if timeout(EXIT_GRACE, child.wait()).await.is_err() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
     }
 

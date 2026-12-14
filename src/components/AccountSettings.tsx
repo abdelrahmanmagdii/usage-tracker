@@ -108,7 +108,9 @@ export function AccountSettings() {
           disabled={busy}
           onChange={(event) => setProvider(event.target.value as ProviderId)}
         >
-          {PROVIDER_CATALOG.map((tool) => (
+          {/* Devin reads only its CLI's current login and Cursor only the API
+              key saved above: no profiles to pick. */}
+          {PROVIDER_CATALOG.filter((tool) => tool.id !== "devin" && tool.id !== "cursor").map((tool) => (
             <option key={tool.id} value={tool.id}>
               {tool.label}
             </option>

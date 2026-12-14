@@ -42,8 +42,10 @@ export function formatLeadTime(ms: number): string {
   return days === 1 ? "1 day" : `${days} days`;
 }
 
-/** Matches the tray's stale marker (`TRAY_STALE_AFTER_SECS`). */
-export const STALE_AFTER_SECS = 15 * 60;
+/** Matches the tray's stale marker (`TRAY_STALE_AFTER_SECS`): two
+ * background intervals, so a healthy meter waiting for its next check every
+ * 15 minutes never reads as stale. */
+export const STALE_AFTER_SECS = 30 * 60;
 
 /**
  * Whether a provider's numbers describe usage right now: it is connected and
@@ -62,7 +64,7 @@ export function isLiveReading(
   return age !== null && !age.stale;
 }
 
-/** "Updated 2m ago", flagged stale once a reading is older than 15 minutes. */
+/** "Updated 2m ago", flagged stale once a reading is older than 30 minutes. */
 export function freshness(
   updatedAtSeconds?: number | null,
   nowMs = Date.now(),

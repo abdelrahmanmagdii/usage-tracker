@@ -33,7 +33,6 @@ const invoke = vi.hoisted(() =>
           opencode: [],
           devin: [],
           antigravity: [],
-          gemini: [],
         };
       case "get_autostart":
         return backend.autostart;

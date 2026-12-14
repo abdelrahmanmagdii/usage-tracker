@@ -12,11 +12,14 @@ import { TiboWatch } from "./components/TiboWatch";
 import { ResetAlert } from "./components/ResetAlert";
 import { SettingsModal } from "./components/SettingsModal";
 import { ProviderSection } from "./components/ProviderSection";
+import { OverviewRow } from "./components/OverviewRow";
 import { MissingProviders } from "./components/MissingProviders";
 import { Onboarding } from "./components/Onboarding";
 import { Freshness } from "./components/Freshness";
 import { AccountChip } from "./components/AccountChip";
 import { useProviderMeters } from "./hooks/useProviderMeters";
+import { useExpandedProviders } from "./hooks/useExpandedProviders";
+import type { CodexMeter } from "./hooks/useCodexMeter";
 import { NowProvider, WithNow, useNow } from "./hooks/useNow";
 import {
   DEFAULT_PREFS,
@@ -34,8 +37,10 @@ import { notifyFreshResets } from "./features/tibo-watch/notifications";
 import { formatCountdown, windowDurationLabel } from "./lib/rateLimits";
 import { demoMode } from "./lib/demo";
 import { isLiveReading } from "./lib/time";
+import { historySeries, projectedRunOut } from "./lib/history";
+import { mostUrgent, rankProviders } from "./lib/urgency";
 import { previewPrefs, previewResetEvent } from "./lib/preview";
-import type { ConnectionState, RateLimitBucket } from "./types/codex";
+import type { ConnectionState, RateLimitBucket, ResetEvent } from "./types/codex";
 import { deviceName, trayName } from "./lib/platform";
 
 const inTauri = () => "__TAURI_INTERNALS__" in window;
@@ -103,6 +108,73 @@ export function HeaderSummary({ entries }: { entries: HeadlineEntry[] }) {
   );
 }
 
+type CodexBlockProps = {
+  meter: CodexMeter;
+  dense: boolean;
+  /** Other tools are on screen too, so a Codex problem needs only a note. */
+  othersRender: boolean;
+  events: ResetEvent[];
+  /** Inside an overview row's body: the row already names Codex. */
+  inOverview?: boolean;
+};
+
+/** Codex's cards, credits, usage and reset watch. */
+function CodexBlock({ meter, dense, othersRender, events, inOverview = false }: CodexBlockProps) {
+  const { state, buckets, resetCredits, usage, refresh } = meter;
+  const connected = state.connection === "connected";
+  return (
+    <>
+      {!connected ? (
+        <ConnectionStateView state={state} onRetry={() => void refresh()} compact={othersRender} />
+      ) : buckets.length ? (
+        <>
+          <WithNow>
+            {(now) => (
+              <>
+                <div className={`section-label ${inOverview ? "provider-meta" : "provider-label codex-label"}`}>
+                  {inOverview ? null : <span>Codex</span>}
+                  <AccountChip sourceLabel={meter.sourceLabel} maskedIdentity={meter.maskedIdentity} />
+                  <Freshness updatedAt={state.updatedAt} now={now} />
+                </div>
+                <div className="quota-list">
+                  {buckets.map((bucket) => (
+                    <QuotaSection
+                      key={bucket.id}
+                      provider="codex"
+                      bucket={bucket}
+                      now={now}
+                      dense={dense}
+                      live={isLiveReading(state.connection, state.updatedAt, now)}
+                      scopeId={meter.scopeId}
+                      historyAllowed={meter.historyAllowed}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </WithNow>
+          {resetCredits.availableCount > 0 ? (
+            <div className="reset-credit" title="Reset credits on your Codex account. Each one renews a window on demand.">
+              <Ticket size={15} aria-hidden="true" /><strong>{resetCredits.availableCount}</strong> reset credit{resetCredits.availableCount === 1 ? "" : "s"} on your account
+            </div>
+          ) : null}
+          {usage ? <UsageDetails usage={usage} /> : null}
+        </>
+      ) : (
+        <div className="state-panel glass-tile" role="status">
+          <ShieldCheck size={22} aria-hidden="true" />
+          <h2>No rate-limit buckets returned</h2>
+          <p>Codex is connected, but this account did not report a quota window.</p>
+          <button className="secondary-button" onClick={() => void refresh()}>Refresh</button>
+        </div>
+      )}
+      {connected || othersRender ? (
+        <WithNow>{(now) => <TiboWatch now={now} events={events} />}</WithNow>
+      ) : null}
+    </>
+  );
+}
+
 export default function App() {
   // The clock sits above the popover so a tick re-renders only the
   // countdowns, not the shell, the meters' derived lists or an open sheet.
@@ -115,11 +187,12 @@ export default function App() {
 
 function Popover() {
   const meters = useProviderMeters();
-  const { state, buckets, resetCredits, usage, refresh } = meters.codex;
+  const { state, buckets } = meters.codex;
   const [prefs, setPrefs] = useState<AppPrefs>(
     () => previewPrefs(window.location.search) ?? DEFAULT_PREFS,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const { expanded, toggle } = useExpandedProviders();
   const [onboarding, setOnboarding] = useState(false);
   const [demo, setDemo] = useState(false);
   // True once the saved prefs (or a broadcast of them) have arrived. Until
@@ -261,7 +334,6 @@ function Popover() {
   }, [settingsOpen, onboarding, closeOnboarding]);
 
   const showCodex = isVisible(prefs, "codex");
-  const connected = state.connection === "connected";
   const headline = useMemo<HeadlineEntry[]>(
     () =>
       PROVIDER_CATALOG.flatMap((provider) =>
@@ -293,6 +365,38 @@ function Popover() {
     (provider) => isVisible(prefs, provider.id) && isPresent(meters[provider.id].state),
   );
   const nothingEnabled = PROVIDER_CATALOG.every((provider) => !isVisible(prefs, provider.id));
+
+  // With more than one tool on screen each folds into a one-line summary,
+  // most pressing first; a single tool keeps its full cards. The order is
+  // worked out when readings change, not on the clock's tick, so rows do not
+  // shuffle while the popover is being read.
+  const ranked = useMemo(() => {
+    const nowMs = Date.now();
+    return rankProviders(
+      PROVIDER_CATALOG.filter((provider) =>
+        provider.id === "codex" ? codexRenders : isVisible(prefs, provider.id) && isPresent(meters[provider.id].state),
+      ).map((provider) => {
+        const meter = meters[provider.id];
+        const live = isLiveReading(meter.state.connection, meter.state.updatedAt, nowMs);
+        const top = mostUrgent(meter.buckets, (bucket) =>
+          live && meter.historyAllowed
+            ? projectedRunOut(historySeries(provider.id, bucket.id, meter.scopeId), bucket, nowMs)
+            : null,
+        );
+        return { id: provider.id, live, top };
+      }),
+    );
+  }, [meters, prefs, codexRenders]);
+  const overviewMode = ranked.length > 1;
+  const ordered = overviewMode
+    ? ranked.map((entry) => entry.id)
+    : PROVIDER_CATALOG.filter((provider) => isVisible(prefs, provider.id)).map((provider) => provider.id);
+  const codexProps: CodexBlockProps = {
+    meter: meters.codex,
+    dense: prefs.denseLayout,
+    othersRender,
+    events: codexScopedEvents,
+  };
 
   return (
     <main className="app-shell" data-tauri-drag-region>
@@ -352,70 +456,50 @@ function Popover() {
 
       <div className="content-scroll">
         {showCodex ? <WithNow>{(now) => <ResetAlert now={now} events={codexScopedEvents} />}</WithNow> : null}
-        {showCodex && !connected ? (
-          <ConnectionStateView
-            state={state}
-            onRetry={() => void refresh()}
-            compact={othersRender}
-          />
-        ) : showCodex && buckets.length ? (
-          <>
-            <WithNow>
-              {(now) => (
-                <>
-                  <div className="section-label provider-label codex-label">
-                    <span>Codex</span>
-                    <AccountChip sourceLabel={meters.codex.sourceLabel} maskedIdentity={meters.codex.maskedIdentity} />
-                    <Freshness updatedAt={state.updatedAt} now={now} />
+        {ordered.map((id) => {
+          const rank = overviewMode ? ranked.find((entry) => entry.id === id) : undefined;
+          const overview = rank
+            ? { top: rank.top, live: rank.live, expanded: expanded.has(id), onToggle: () => toggle(id) }
+            : undefined;
+          if (id === "codex") {
+            if (!overview) return <CodexBlock key="codex" {...codexProps} />;
+            return (
+              <section key="codex" className="provider-block is-overview" data-provider="codex" aria-label="Codex">
+                <OverviewRow
+                  id="codex"
+                  label="Codex"
+                  icon={null}
+                  state={state}
+                  buckets={buckets}
+                  top={overview.top}
+                  live={overview.live}
+                  expanded={overview.expanded}
+                  onToggle={overview.onToggle}
+                />
+                {overview.expanded ? (
+                  <div id="codex-overview-body" className="overview-body">
+                    <CodexBlock {...codexProps} inOverview />
                   </div>
-                  <div className="quota-list">
-                    {buckets.map((bucket) => (
-                      <QuotaSection
-                        key={bucket.id}
-                        provider="codex"
-                        bucket={bucket}
-                        now={now}
-                        dense={prefs.denseLayout}
-                        live={isLiveReading(state.connection, state.updatedAt, now)}
-                        scopeId={meters.codex.scopeId}
-                        historyAllowed={meters.codex.historyAllowed}
-                      />
-                    ))}
-                  </div>
-                </>
-              )}
-            </WithNow>
-            {resetCredits.availableCount > 0 ? (
-              <div className="reset-credit" title="Reset credits on your Codex account. Each one renews a window on demand.">
-                <Ticket size={15} aria-hidden="true" /><strong>{resetCredits.availableCount}</strong> reset credit{resetCredits.availableCount === 1 ? "" : "s"} on your account
-              </div>
-            ) : null}
-            {usage ? <UsageDetails usage={usage} /> : null}
-          </>
-        ) : showCodex ? (
-          <div className="state-panel glass-tile" role="status">
-            <ShieldCheck size={22} aria-hidden="true" />
-            <h2>No rate-limit buckets returned</h2>
-            <p>Codex is connected, but this account did not report a quota window.</p>
-            <button className="secondary-button" onClick={() => void refresh()}>Refresh</button>
-          </div>
-        ) : null}
-        {showCodex && (connected || othersRender) ? (
-          <WithNow>{(now) => <TiboWatch now={now} events={codexScopedEvents} />}</WithNow>
-        ) : null}
-        {SECTION_PROVIDERS.map(({ id, label, icon: Icon, signedOutHint }) =>
-          isVisible(prefs, id) ? (
+                ) : null}
+              </section>
+            );
+          }
+          const provider = SECTION_PROVIDERS.find((entry) => entry.id === id);
+          if (!provider) return null;
+          const Icon = provider.icon;
+          return (
             <ProviderSection
               key={id}
               id={id}
-              label={label}
+              label={provider.label}
               icon={Icon ? <Icon size={14} aria-hidden="true" /> : null}
               meter={meters[id]}
               dense={prefs.denseLayout}
-              signedOutHint={signedOutHint ?? ""}
+              signedOutHint={provider.signedOutHint ?? ""}
+              overview={overview}
             />
-          ) : null,
-        )}
+          );
+        })}
         {!codexRenders && !othersRender ? (
           <div className="state-panel glass-tile" role="status">
             <PlugZap size={22} strokeWidth={1.8} aria-hidden="true" />
@@ -423,7 +507,7 @@ function Popover() {
             <p>
               {nothingEnabled
                 ? "Turn a tool back on in Settings to see its quota here."
-                : `UsageBar reads the logins Codex, Claude Code, Cursor, OpenCode Go, Devin, Antigravity, and Gemini CLI already keep on this ${deviceName}. Sign in to one of them, then refresh.`}
+                : `UsageBar reads the logins Codex, Claude Code, Cursor, OpenCode Go, Devin, and Antigravity already keep on this ${deviceName}. Sign in to one of them, then refresh.`}
             </p>
             <button className="secondary-button" onClick={() => setOnboarding(true)}>
               Open setup guide

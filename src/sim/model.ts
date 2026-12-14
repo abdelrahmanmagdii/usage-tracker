@@ -13,7 +13,7 @@
  * fixed `seed` and `start` are reproducible.
  *
  * Payload shapes mirror what the Rust backend emits (see
- * src-tauri/src/demo.rs and src-tauri/src/provider.rs): `rateLimitsByLimitId`
+ * src-tauri/src/demo/sample.rs and src-tauri/src/provider.rs): `rateLimitsByLimitId`
  * snapshots with `primary` / `secondary` windows in unix seconds.
  */
 import { hash01, hashString } from "./rng";
@@ -21,7 +21,7 @@ import { hash01, hashString } from "./rng";
 /** The account scope a simulated profile reads under; seeds, caches and alert state share it. */
 export const simScope = (provider: string, profile = "default"): string => `sim-${provider}-${profile}`;
 
-export const SIM_PROVIDERS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity", "gemini"] as const;
+export const SIM_PROVIDERS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity"] as const;
 export type SimProvider = (typeof SIM_PROVIDERS)[number];
 
 export type SimConnection =
@@ -69,7 +69,7 @@ export type ConnectionEvent = {
   until?: number;
   connection: SimConnection;
   diagnostic?: string;
-  /** When set, `refresh_<provider>` rejects with this message meanwhile. */
+  /** When set, `refresh_provider` rejects with this message meanwhile. */
   refreshError?: string;
 };
 
@@ -107,7 +107,7 @@ function w(
   return { limitId, kind, mins, used, resetsIn: Math.round(resetsIn), ...extra };
 }
 
-/** The demo-mode numbers from src-tauri/src/demo.rs. */
+/** The demo-mode numbers from src-tauri/src/demo/sample.rs. */
 function baseProviders(): Record<SimProvider, ProviderSpec> {
   return {
     codex: {
@@ -181,17 +181,6 @@ function baseProviders(): Record<SimProvider, ProviderSpec> {
         w("argon-weekly", "secondary", 10_080, 3, 6 * D, { label: "Gemini 4 Argon weekly", name: "Gemini 4 Argon" }),
       ],
     },
-    gemini: {
-      plan: "Free",
-      accountType: "oauth",
-      connection: "connected",
-      weight: 0.4,
-      pollSecs: 300,
-      windows: [
-        w("gemini-pro", "primary", 1_440, 41, 11 * H, { label: "Pro models", name: "Gemini Pro" }),
-        w("gemini-flash", "secondary", 1_440, 17, 11 * H, { label: "Flash models", name: "Gemini Flash" }),
-      ],
-    },
   };
 }
 
@@ -233,7 +222,6 @@ function scenarioBusy(): Scenario {
       opencode: withUsed(base.opencode, [55, 49, 23]),
       devin: withUsed(base.devin, [77, 61]),
       antigravity: withUsed(base.antigravity, [48, 62, 39, 51, 12]),
-      gemini: withUsed(base.gemini, [69, 40]),
     },
     timeline: [],
   };
@@ -277,7 +265,6 @@ function scenarioNearlyOut(): Scenario {
       opencode: withUsed(base.opencode, [100, 92, 64]),
       devin: withUsed(base.devin, [91, 86]),
       antigravity: withUsed(base.antigravity, [94, 87, 99, 90, 41]),
-      gemini: withUsed(base.gemini, [100, 83]),
     },
     timeline: [],
   };
@@ -288,7 +275,7 @@ function scenarioErrors(): Scenario {
   return {
     id: "errors",
     description:
-      "Devin's API fails, Gemini is signed out, Antigravity is not running; Claude signs out at +10m and recovers at +40m; Codex's App Server restarts at +20m.",
+      "Devin's CLI fails to start, Antigravity is not running; Claude signs out at +10m and recovers at +40m; Codex's App Server restarts at +20m.",
     activity: 1,
     busyness: 1,
     onboardingComplete: true,
@@ -296,11 +283,6 @@ function scenarioErrors(): Scenario {
     providers: {
       ...base,
       antigravity: { ...base.antigravity, connection: "cli_not_found" },
-      gemini: {
-        ...base.gemini,
-        connection: "not_authenticated",
-        diagnostic: "Gemini CLI is signed in with a personal Google account, which no longer gets quota access.",
-      },
     },
     timeline: [
       {
@@ -308,8 +290,8 @@ function scenarioErrors(): Scenario {
         at: -15 * 60,
         until: 25 * 60,
         connection: "error",
-        diagnostic: "Devin returned HTTP 503",
-        refreshError: "Devin returned HTTP 503",
+        diagnostic: "The Devin CLI could not be started",
+        refreshError: "The Devin CLI could not be started",
       },
       {
         provider: "claude",
@@ -351,7 +333,6 @@ function scenarioFreshInstall(): Scenario {
       opencode: absent(base.opencode),
       devin: absent(base.devin),
       antigravity: absent(base.antigravity),
-      gemini: absent(base.gemini),
     },
     // The Codex App Server takes a moment to answer on first launch.
     timeline: [{ provider: "codex", at: -1, until: 3, connection: "starting" }],

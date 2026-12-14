@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::accounts::{self, ActiveSource, Source};
@@ -30,25 +30,25 @@ use crate::provider::{
     finite_f64, now_unix_seconds, parse_reset_timestamp, rate_limits_map, window_snapshot,
     ProviderState,
 };
+use crate::registry::Provider;
 use crate::statusline::{
     modified_millis, read_settings, read_snapshot, statusline_command, statusline_entry,
     write_settings,
 };
-use crate::tray;
 
 /// First argument that turns UsageBar into the Antigravity CLI's status line.
 pub const STATUSLINE_FLAG: &str = "--antigravity-statusline";
 const TOOL: &str = "antigravity";
 const FIVE_HOUR_MINS: f64 = 300.0;
 const WEEKLY_MINS: f64 = 10_080.0;
-/// `agy usage` pace: every 5 minutes, as T3 Code does, since each `agy` start
-/// unpacks its bundle. Failures back off up to an hour; while the status line
-/// reports live, a check every 15 minutes is enough.
+/// `agy usage` pace: the background interval every polled meter shares (each
+/// `agy` start unpacks its bundle). Failures back off up to an hour; while
+/// the status line reports live, a check every hour is enough.
 const PROBE_PACE: crate::official_cli::CheckPace = crate::official_cli::CheckPace {
-    every: 5 * 60,
+    every: crate::registry::BACKGROUND_EVERY_SECS,
     max: 60 * 60,
     user_min: 30,
-    while_live: 15 * 60,
+    while_live: 60 * 60,
 };
 
 #[derive(Clone)]
@@ -112,13 +112,13 @@ impl AntigravityManager {
     }
 
     pub async fn refresh(&self) -> Result<ProviderState, String> {
-        self.refresh_inner(false).await
+        self.refresh_inner(false, false).await
     }
 
     /// User-initiated refresh (Retry / Connect): also adds UsageBar to the
     /// Antigravity CLI's status line when it is not there yet.
     pub async fn refresh_from_user(&self) -> Result<ProviderState, String> {
-        self.refresh_inner(true).await
+        self.refresh_inner(true, true).await
     }
 
     /// Takes UsageBar back out of the Antigravity CLI's status line,
@@ -134,16 +134,16 @@ impl AntigravityManager {
         self.refresh().await
     }
 
-    async fn refresh_inner(&self, connect: bool) -> Result<ProviderState, String> {
-        if crate::demo::enabled() {
-            return Ok(self.snapshot().await);
-        }
-        if !self
-            .app
-            .state::<crate::prefs::PrefsStore>()
-            .get()
-            .is_visible(crate::prefs::PROVIDER_ANTIGRAVITY)
-        {
+    /// Asks `agy` at the user's pace without connecting the status line:
+    /// opening the popover, the tray's Refresh, turning the meter on.
+    pub async fn refresh_for_user(&self) -> Result<ProviderState, String> {
+        self.refresh_inner(false, true).await
+    }
+
+    /// `connect` adds UsageBar to the status line; `user` checks at the
+    /// user's pace (sooner, and even while they are away).
+    async fn refresh_inner(&self, connect: bool, user: bool) -> Result<ProviderState, String> {
+        if !crate::meter_core::shown(&self.app, Provider::Antigravity) {
             return Ok(self.snapshot().await);
         }
 
@@ -166,7 +166,7 @@ impl AntigravityManager {
             .and_then(|saved| saved.get("savedAt"))
             .and_then(Value::as_u64);
         let now = now_unix_seconds();
-        let checked = self.check_usage(&source, now, connect, saved_at).await;
+        let checked = self.check_usage(&source, now, user, saved_at).await;
         let context = accounts::context_from(
             "antigravity",
             &source,
@@ -417,8 +417,7 @@ impl AntigravityManager {
 
     async fn emit_state(&self) {
         let state = self.snapshot().await;
-        let _ = self.app.emit("antigravity://state", state);
-        tray::refresh_unified_tray(&self.app).await;
+        crate::meter_core::publish(&self.app, Provider::Antigravity, &state).await;
     }
 }
 

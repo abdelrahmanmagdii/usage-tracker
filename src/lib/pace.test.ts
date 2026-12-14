@@ -39,7 +39,8 @@ describe("projectedRunOut", () => {
 describe("freshness", () => {
   it("labels recent readings and flags stale ones", () => {
     expect(freshness(now / 1000 - 120, now)).toEqual({ label: "Updated 2m ago", stale: false });
-    expect(freshness(now / 1000 - 20 * 60, now)).toEqual({ label: "Updated 20m ago", stale: true });
+    expect(freshness(now / 1000 - 20 * 60, now)).toEqual({ label: "Updated 20m ago", stale: false });
+    expect(freshness(now / 1000 - 40 * 60, now)).toEqual({ label: "Updated 40m ago", stale: true });
     expect(freshness(null, now)).toBeNull();
   });
 });

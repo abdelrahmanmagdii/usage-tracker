@@ -1,17 +1,23 @@
 [package]
 name = "usagebar"
 version = "0.2.7"
-description = "Codex, Claude, Cursor, OpenCode, Devin, Antigravity, and Gemini CLI quota windows and reset times, in the Mac menu bar."
+description = "Codex, Claude, Cursor, OpenCode, Devin, and Antigravity quota windows and reset times, in the Mac menu bar."
 authors = ["UsageBar contributors"]
 edition = "2021"
 
 [lib]
 name = "usagebar_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: staticlib and cdylib were for mobile targets.
+crate-type = ["rlib"]
 
 [build-dependencies]
 cc = "1"
 tauri-build = { version = "2", features = [] }
+
+[features]
+# Sample quotas and a localhost control port for screen recordings. Off in
+# every shipped build: without it, `--demo` and USAGEBAR_DEMO do nothing.
+demo = []
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["std", "alloc"] }
@@ -31,9 +37,6 @@ which = "8"
 [target."cfg(any(target_os = \"macos\", target_os = \"windows\"))".dependencies]
 rfd = { version = "0.17", default-features = false }
 
-[target."cfg(not(target_os = \"macos\"))".dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
-
 [target."cfg(target_os = \"windows\")".dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
@@ -41,7 +44,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSScreen", "NSWindow", "NSApplication", "NSResponder", "NSButton", "NSControl", "NSView"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
-rusqlite = { version = "0.32", default-features = false }
 window-vibrancy = "0.6"
 
 [dev-dependencies]

@@ -26,9 +26,10 @@ through, so it keeps working while app internals are refactored:
 
 - **Tauri IPC** — `mockWindows` + `mockIPC` from `@tauri-apps/api/mocks`.
   Every command in `src-tauri/src/commands.rs` is answered by
-  `src/sim/backend.ts` (`get_*_state`, `refresh_*`, `get_app_prefs`,
+  `src/sim/backend.ts` (`get_provider_state`, `refresh_provider`, `get_app_prefs`,
   `get_tray_windows`, all `set_*` settings, `complete_onboarding`,
   `is_demo_mode`, `get_autostart`, `set_reset_incoming`, `open_post_url`,
+  the Cursor API key commands (an in-memory flag; nothing is stored),
   window commands, the notification plugin). Events — `<provider>://state`,
   `usagebar://prefs`, `usagebar://show-onboarding`, `usagebar://demo` — go
   through a small listen/unlisten/emit bus in `main.ts`. (Not
@@ -59,7 +60,7 @@ through, so it keeps working while app internals are refactored:
   `normalize_alert_thresholds`. Hidden providers are not polled; showing one
   refreshes all, like `set_provider_visible`.
 - **Quota windows** use the shapes and starting numbers from
-  `src-tauri/src/demo.rs` (`rateLimitsByLimitId` snapshots, `primary` /
+  `src-tauri/src/demo/sample.rs` (`rateLimitsByLimitId` snapshots, `primary` /
   `secondary`, unix-second `resetsAt`). Each provider has a seeded activity
   curve (10-minute slots: working-hours sessions, quiet nights and weekends,
   occasional bursts). A window's usage is the activity consumed since it
@@ -70,7 +71,7 @@ through, so it keeps working while app internals are refactored:
   Antigravity 120 s, the others 300 s — simulated seconds. A connection change
   (sign-out, recovery, App Server start) is reported at once.
 - **Failures**: a provider that fails keeps its last good reading
-  (`Showing the last known usage …`), `refresh_*` can reject (the frontend's
+  (`Showing the last known usage …`), `refresh_provider` can reject (the frontend's
   `stateAfterRefreshFailure` path), `cli_not_found` hides it.
 - **Usage alerts** follow `alerts.rs` (first sighting seeds silently, one
   notification for the highest threshold crossed, "fresh window" when usage
@@ -93,11 +94,11 @@ activity uses UTC hours so it does not depend on the machine's time zone
 
 | id | what it shows |
 | --- | --- |
-| `default` | demo.rs numbers on a normal working day; Claude's Fable week renews 47 minutes in |
+| `default` | demo/sample.rs numbers on a normal working day; Claude's Fable week renews 47 minutes in |
 | `busy` | every tool in heavy use, bursts, windows hitting 100%, a Codex reset announced for +42 min (reset banner, Reset Radar, `⚡` tray) |
 | `idle` | nothing used for six hours: meters hold still, countdowns run, windows renew |
 | `nearly-out` | most windows above 85%, several at the limit; alerts fire as usage crosses 95% |
-| `errors` | Devin's API returns 503 (refresh rejects) until +25m, Gemini signed out with a personal account, Antigravity not running; Claude signs out at +10m and recovers at +40m; Codex App Server restarts at +20m; Cursor times out at +60–90m |
+| `errors` | Devin's CLI cannot be started (refresh rejects) until +25m, Antigravity not running; Claude signs out at +10m and recovers at +40m; Codex App Server restarts at +20m; Cursor times out at +60–90m |
 | `fresh-install` | onboarding open, no history, only Codex and Claude Code signed in; Codex "starting" for 3 s |
 
 ### URL parameters
@@ -137,11 +138,11 @@ __sim.now()                    // simulated ISO time
 __sim.speed(600)               // 10 simulated minutes per second; __sim.pause(), __sim.play(1)
 __sim.advance("2h")            // jump ahead ("90", "15m", "1d6h"); __sim.travelTo("2026-11-06T09:00:00Z")
 __sim.signOut("claude", 600)   // signed out for 10 simulated minutes (omit to stay signed out)
-__sim.fail("cursor", "HTTP 500", 300)   // error state; refresh_cursor rejects meanwhile
+__sim.fail("cursor", "HTTP 500", 300)   // error state; refreshing cursor rejects meanwhile
 __sim.uninstall("devin"); __sim.recover("devin"); __sim.setConnection("codex", "starting", undefined, 5)
 __sim.surpriseReset("codex")   // renew a provider's windows early (the app may flag a surprise reset)
 __sim.refresh()                // poll every provider now (or __sim.refresh("claude"))
-__sim.state("claude")          // what get_claude_state would return
+__sim.state("claude")          // what get_provider_state returns for claude
 __sim.prefs(); __sim.setPrefs({ denseLayout: true })   // emits usagebar://prefs
 __sim.openSettings(); __sim.closeSettings(); __sim.scroll(300); __sim.showOnboarding()
 __sim.emit("usagebar://show-onboarding", null)          // any raw event
@@ -159,8 +160,8 @@ demo-only, click the footer button instead.
 
 - New backend command → add a `case` in `SimBackend.handle` (`src/sim/backend.ts`).
 - New provider → add it to `SIM_PROVIDERS` and `baseProviders()` in
-  `src/sim/model.ts` (the `get_<id>_state` / `refresh_<id>` / `<id>://state`
-  names follow automatically).
+  `src/sim/model.ts` (`get_provider_state` / `refresh_provider` take the id,
+  and the `<id>://state` event name follows automatically).
 - New scenario → a function in `model.ts` registered in `SCENARIOS`.
 - `npx vitest run src/sim` covers the model and the prefs helpers.
 
@@ -279,14 +280,14 @@ npm run sim:linux -- --no-demo       # real providers against an empty, isolated
 npm run sim:linux -- --hold 600      # keep it running on the Xvfb display for 10 minutes
 ```
 
-What it does: `cargo build` (a debug build pointed at a private Vite port with
-`TAURI_CONFIG='{"build":{"devUrl":…}}'`, or `--features tauri/custom-protocol`
-after `npm run build` for `--embedded`), copies the binary into
+What it does: `cargo build --features demo` (a debug build pointed at a
+private Vite port with `TAURI_CONFIG='{"build":{"devUrl":…}}'`, or with
+`tauri/custom-protocol` added after `npm run build` for `--embedded`), copies the binary into
 `sim-shots/linux/` (the cargo target dir may be shared), starts `Xvfb`, and
 launches `usagebar --demo` under `dbus-run-session` with `HOME`/`XDG_*`
 pointing at `sim-shots/linux/home`. It then drives the window through the
 demo control port (`SHOW`, `GEOMETRY main`, `SCROLL 700`, `SETTINGS`,
-`QUIT`; see `src-tauri/src/demo.rs`) and screenshots the root window with
+`QUIT`; see `src-tauri/src/demo/sample.rs`) and screenshots the root window with
 ImageMagick `import`, cropped to the window: `linux-main.png`,
 `linux-scrolled.png`, `linux-settings.png` (plus `*-screen.png`), and
 `linux-run.log`.

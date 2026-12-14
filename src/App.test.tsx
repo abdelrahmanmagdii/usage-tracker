@@ -8,6 +8,8 @@ import type { CodexBackendState } from "./types/codex";
 
 const ipc = vi.hoisted(() => ({
   states: {} as Record<string, unknown>,
+  /** What `get_provider_state` / `refresh_provider` return, by provider id. */
+  meters: {} as Record<string, unknown>,
   invoke: vi.fn(),
   handlers: new Map<string, Array<(event: { payload: unknown }) => void>>(),
 }));
@@ -44,8 +46,8 @@ const prefs: AppPrefs = {
   denseLayout: false,
   combinedTray: true,
   onboardingComplete: true,
-  // Gemini is off until turned on; these tests cover a user who did.
-  providers: { gemini: { visible: true } },
+  // Devin is off until turned on; these tests cover a user who did.
+  providers: { devin: { visible: true } },
 };
 
 function reading(usedPercent: number, resetInSecs = 3_600): CodexBackendState {
@@ -61,7 +63,15 @@ function reading(usedPercent: number, resetInSecs = 3_600): CodexBackendState {
 }
 
 const absent: CodexBackendState = { connection: "cli_not_found" };
-const PROVIDERS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity", "gemini"];
+const PROVIDERS = ["codex", "claude", "cursor", "opencode", "devin", "antigravity"];
+
+/** The mocked backend: provider reads by id, everything else by command. */
+async function backend(command: string, args?: { provider?: string }) {
+  if (command === "get_provider_state" || command === "refresh_provider") {
+    return ipc.meters[args?.provider ?? ""];
+  }
+  return ipc.states[command];
+}
 
 function emit(event: string, payload: unknown) {
   act(() => {
@@ -90,20 +100,16 @@ beforeEach(() => {
     get_tray_windows: Object.fromEntries(PROVIDERS.map((id) => [id, []])),
     get_autostart: false,
     is_demo_mode: false,
-    get_codex_state: reading(30, 2 * 3_600),
-    get_claude_state: reading(60),
-    get_cursor_state: absent,
-    get_opencode_state: absent,
-    get_devin_state: absent,
-    get_antigravity_state: reading(10),
-    get_gemini_state: reading(20),
   };
-  ipc.invoke.mockImplementation(async (command: string) => {
-    if (command in ipc.states) return ipc.states[command];
-    const refreshed = /^refresh_(\w+)$/.exec(command)?.[1];
-    if (refreshed) return ipc.states[`get_${refreshed}_state`];
-    return undefined;
-  });
+  ipc.meters = {
+    codex: reading(30, 2 * 3_600),
+    claude: reading(60),
+    cursor: absent,
+    opencode: absent,
+    devin: reading(20),
+    antigravity: reading(10),
+  };
+  ipc.invoke.mockImplementation(backend);
 });
 
 afterEach(() => {
@@ -116,16 +122,46 @@ afterEach(() => {
 });
 
 describe("App", () => {
-  it("renders a section per signed-in tool from the catalog", async () => {
+  it("folds each signed-in tool into an overview row, most pressing first", async () => {
     const { container } = await renderApp();
-    const sections = [...container.querySelectorAll("section.provider-block")];
-    expect(sections.map((section) => section.getAttribute("data-provider"))).toEqual(["claude", "antigravity", "gemini"]);
-    expect(screen.getByRole("region", { name: "Gemini CLI" })).toBeTruthy();
-    const glyph = (id: string) => container.querySelector(`[data-provider="${id}"] .provider-label svg`)?.getAttribute("class");
-    expect(glyph("gemini")).toContain("lucide-gem");
+    const sections = [...container.querySelectorAll("section.provider-block.is-overview")];
+    // Claude has the lowest window (40% left), so it leads; the rest are equal and keep catalog order.
+    expect(sections.map((section) => section.getAttribute("data-provider"))).toEqual(["claude", "codex", "devin", "antigravity"]);
+    expect(screen.getByRole("region", { name: "Devin" })).toBeTruthy();
+    // Rows start closed: no cards until one is opened.
+    expect(container.querySelectorAll(".quota-section")).toHaveLength(0);
+    const glyph = (id: string) => container.querySelector(`[data-provider="${id}"] .overview-name svg`)?.getAttribute("class");
+    expect(glyph("devin")).toContain("lucide-diamond");
     expect(glyph("antigravity")).toContain("lucide-sparkle");
     // The header shows the tool closest to running out: Claude, 40% left.
     expect(container.querySelector(".available-value strong")?.textContent).toBe("40");
+  });
+
+  it("opens a row's cards on click and closes them on a second click", async () => {
+    const { container } = await renderApp();
+    const row = container.querySelector<HTMLButtonElement>('[aria-controls="claude-overview-body"]')!;
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll("#claude-overview-body .quota-section").length).toBeGreaterThan(0);
+    fireEvent.click(row);
+    expect(container.querySelector("#claude-overview-body")).toBeNull();
+  });
+
+  it("folds every row again once the popover is hidden", async () => {
+    localStorage.setItem("codex-meter.expanded-providers.v1", JSON.stringify(["claude"]));
+    const { container } = await renderApp();
+    // An earlier build's saved open rows are ignored and cleared.
+    expect(container.querySelector("#claude-overview-body")).toBeNull();
+    expect(localStorage.getItem("codex-meter.expanded-providers.v1")).toBeNull();
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[aria-controls="claude-overview-body"]')!);
+    expect(container.querySelector("#claude-overview-body")).not.toBeNull();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    visibility.mockRestore();
+    expect(container.querySelector("#claude-overview-body")).toBeNull();
   });
 
   it("ticks the countdowns without re-rendering the rest of the popover", async () => {
@@ -141,33 +177,35 @@ describe("App", () => {
   });
 
   it("refreshes only the tools that are shown", async () => {
-    ipc.states.get_app_prefs = { ...prefs, providers: { claude: { visible: false }, gemini: { visible: true } } };
+    ipc.states.get_app_prefs = { ...prefs, providers: { claude: { visible: false }, devin: { visible: true } } };
     await renderApp();
     ipc.invoke.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Refresh usage data" }));
-    const commands = ipc.invoke.mock.calls.map(([command]) => command);
-    expect(commands).toContain("refresh_codex");
-    expect(commands).toContain("refresh_gemini");
-    expect(commands).not.toContain("refresh_claude");
+    const refreshed = ipc.invoke.mock.calls
+      .filter(([command]) => command === "refresh_provider")
+      .map(([, args]) => (args as { provider: string }).provider);
+    expect(refreshed).toContain("codex");
+    expect(refreshed).toContain("devin");
+    expect(refreshed).not.toContain("claude");
   });
 
   it("keeps a prefs change that lands before the initial prefs read", async () => {
     let resolvePrefs!: (value: AppPrefs) => void;
-    ipc.invoke.mockImplementation(async (command: string) => {
+    ipc.invoke.mockImplementation(async (command: string, args?: { provider?: string }) => {
       if (command === "get_app_prefs") return new Promise((done) => { resolvePrefs = done; });
-      return ipc.states[command];
+      return backend(command, args);
     });
     const { container } = await renderApp();
-    emit("usagebar://prefs", { ...prefs, providers: { gemini: { visible: false } } });
+    emit("usagebar://prefs", { ...prefs, providers: { devin: { visible: false } } });
     await act(async () => resolvePrefs(prefs));
-    expect(container.querySelector('[data-provider="gemini"]')).toBeNull();
+    expect(container.querySelector('[data-provider="devin"]')).toBeNull();
   });
 
   it("says Connecting while a shown tool is still starting, even with Codex hidden", async () => {
     ipc.states.get_app_prefs = { ...prefs, providers: { codex: { visible: false } } };
-    ipc.states.get_claude_state = { connection: "starting" };
-    ipc.states.get_antigravity_state = absent;
-    ipc.states.get_gemini_state = absent;
+    ipc.meters.claude = { connection: "starting" };
+    ipc.meters.antigravity = absent;
+    ipc.meters.devin = absent;
     await renderApp();
     expect(screen.getByText("Connecting…")).toBeTruthy();
     emit("claude://state", absent);
@@ -181,7 +219,7 @@ describe("App", () => {
     fireEvent.click(within(guide).getByRole("button", { name: /Next/ }));
     expect(within(guide).getByText("Codex")).toBeTruthy();
     expect(within(guide).getByText("Claude Code")).toBeTruthy();
-    expect(within(guide).getByText("Gemini CLI")).toBeTruthy();
+    expect(within(guide).getByText("Devin")).toBeTruthy();
     expect(within(guide).queryByText("Cursor")).toBeNull();
   });
 

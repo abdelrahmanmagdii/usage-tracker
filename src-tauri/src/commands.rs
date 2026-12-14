@@ -4,33 +4,9 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::antigravity::AntigravityManager;
 use crate::claude::{ClaudeManager, ClaudeState};
-use crate::codex::process::{CodexManager, CodexState};
-use crate::cursor::CursorManager;
-use crate::devin::DevinManager;
-use crate::gemini::GeminiManager;
-use crate::opencode::OpenCodeManager;
+use crate::codex::process::CodexManager;
 use crate::provider::ProviderState;
 use crate::registry::{Meters, Provider};
-
-#[tauri::command]
-pub async fn get_codex_state(manager: State<'_, CodexManager>) -> Result<CodexState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_codex(manager: State<'_, CodexManager>) -> Result<CodexState, String> {
-    manager.refresh_or_start().await
-}
-
-#[tauri::command]
-pub async fn get_claude_state(manager: State<'_, ClaudeManager>) -> Result<ClaudeState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_claude(manager: State<'_, ClaudeManager>) -> Result<ClaudeState, String> {
-    manager.refresh_from_user().await
-}
 
 #[tauri::command]
 pub async fn disconnect_antigravity_statusline(
@@ -46,67 +22,7 @@ pub async fn disconnect_claude_statusline(
     manager.disconnect().await
 }
 
-#[tauri::command]
-pub async fn get_cursor_state(manager: State<'_, CursorManager>) -> Result<ProviderState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_cursor(manager: State<'_, CursorManager>) -> Result<ProviderState, String> {
-    manager.refresh().await
-}
-
-#[tauri::command]
-pub async fn get_opencode_state(
-    manager: State<'_, OpenCodeManager>,
-) -> Result<ProviderState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_opencode(
-    manager: State<'_, OpenCodeManager>,
-) -> Result<ProviderState, String> {
-    manager.refresh().await
-}
-
-#[tauri::command]
-pub async fn get_devin_state(manager: State<'_, DevinManager>) -> Result<ProviderState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_devin(manager: State<'_, DevinManager>) -> Result<ProviderState, String> {
-    manager.refresh().await
-}
-
-#[tauri::command]
-pub async fn get_antigravity_state(
-    manager: State<'_, AntigravityManager>,
-) -> Result<ProviderState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_antigravity(
-    manager: State<'_, AntigravityManager>,
-) -> Result<ProviderState, String> {
-    manager.refresh_from_user().await
-}
-
-#[tauri::command]
-pub async fn get_gemini_state(manager: State<'_, GeminiManager>) -> Result<ProviderState, String> {
-    Ok(manager.snapshot().await)
-}
-
-#[tauri::command]
-pub async fn refresh_gemini(manager: State<'_, GeminiManager>) -> Result<ProviderState, String> {
-    manager.refresh().await
-}
-
-/// Any provider's snapshot by id. The per-provider commands above stay for
-/// the renderer that already calls them; this one needs no new code when a
-/// provider is added.
+/// Any provider's snapshot by id, so a new provider needs no new command.
 #[tauri::command]
 pub async fn get_provider_state(
     meters: State<'_, Meters>,
@@ -115,8 +31,7 @@ pub async fn get_provider_state(
     meters.get(Provider::parse(&provider)?).state_json().await
 }
 
-/// The Retry button for any provider by id, with the same semantics as the
-/// matching `refresh_*` command.
+/// The Retry button (and status-line Connect) for any provider by id.
 #[tauri::command]
 pub async fn refresh_provider(
     meters: State<'_, Meters>,
@@ -198,13 +113,15 @@ pub fn set_pace_alerts(app: AppHandle, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Only post links from the reset feed may be handed to `open`, so the
-/// webview cannot launch arbitrary URLs or files.
+/// Only post links from the reset feed, and the Cursor (Grok Build) page
+/// where Settings sends you to make an API key, may be handed to `open`, so
+/// the webview cannot launch arbitrary URLs or files.
 fn is_openable_post_url(url: &str) -> bool {
-    const ALLOWED: [&str; 3] = [
+    const ALLOWED: [&str; 4] = [
         "https://bsky.app/",
         "https://x.com/",
         "https://twitter.com/",
+        "https://grok.com/dashboard/api-keys",
     ];
     ALLOWED.iter().any(|prefix| url.starts_with(prefix))
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -213,9 +130,56 @@ fn is_openable_post_url(url: &str) -> bool {
 #[tauri::command]
 pub fn open_post_url(url: String) -> Result<(), String> {
     if !is_openable_post_url(&url) {
-        return Err("Only reset post links can be opened.".to_owned());
+        return Err("Only reset post links and the Cursor key page can be opened.".to_owned());
     }
     open_in_browser(&url)
+}
+
+/// Whether a Cursor API key is saved or set in UsageBar's environment. The
+/// key itself never reaches the webview.
+#[tauri::command]
+pub fn cursor_api_key_status() -> crate::cursor::KeyStatus {
+    if crate::demo::enabled() {
+        return crate::cursor::KeyStatus {
+            saved: false,
+            from_environment: false,
+        };
+    }
+    crate::cursor::key_status()
+}
+
+/// Saves a Cursor API key, then checks the Cursor meter with it.
+#[tauri::command]
+pub async fn set_cursor_api_key(app: AppHandle, key: String) -> Result<(), String> {
+    let key = crate::cursor::parse_key(&key)?;
+    if crate::demo::enabled() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || crate::cursor::save_key(&key))
+        .await
+        .map_err(|_| "Could not save the API key".to_owned())??;
+    refresh_cursor(&app);
+    Ok(())
+}
+
+/// Deletes the saved Cursor API key; the meter then asks for one.
+#[tauri::command]
+pub async fn clear_cursor_api_key(app: AppHandle) -> Result<(), String> {
+    if crate::demo::enabled() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(crate::cursor::clear_key)
+        .await
+        .map_err(|_| "Could not remove the API key".to_owned())??;
+    refresh_cursor(&app);
+    Ok(())
+}
+
+fn refresh_cursor(app: &AppHandle) {
+    let meter = app.state::<Meters>().get(Provider::Cursor).clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = meter.user_refresh().await;
+    });
 }
 
 /// Hands a vetted https link to the default browser.
@@ -476,7 +440,7 @@ pub fn show_dashboard(app: AppHandle) -> Result<(), String> {
         window.show().map_err(|error| error.to_string())?;
         window.unminimize().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
-        crate::claude::refresh_on_open(&app);
+        crate::registry::refresh_on_open(&app);
     }
     Ok(())
 }
@@ -494,5 +458,7 @@ mod tests {
         assert!(!is_openable_post_url("file:///etc/passwd"));
         assert!(!is_openable_post_url("https://evil.example/x.com/"));
         assert!(!is_openable_post_url("https://x.com/a b"));
+        assert!(is_openable_post_url("https://grok.com/dashboard/api-keys"));
+        assert!(!is_openable_post_url("https://grok.com/"));
     }
 }

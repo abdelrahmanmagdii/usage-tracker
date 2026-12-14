@@ -118,7 +118,7 @@ Only stable `vM.m.p` tags release. The workflow runs, in order:
    `UsageBar_windows_x64-setup.exe` the website links to) are attached to the
    same draft, every required asset and both feeds are checked, and only then
    is the release made public with `gh release edit --draft=false --latest`.
-4. `cask`: pins both `Casks/usagebar.rb` files to the published `.dmg` digest
+4. `cask`: pins `Casks/usagebar.rb` to the published `.dmg` digest
    and pushes a normal commit to the default branch. If branch protection
    refuses it, download the dmg and run
    `node tools/packages.mjs cask <version> <dmg>` locally, then commit.
@@ -190,13 +190,4 @@ is the state where a downloaded copy opens without any Gatekeeper warning.
 - Notarization typically takes a few minutes. If Apple rejects a build, the
   workflow log contains the submission ID; `xcrun notarytool log <id>` explains
   why.
-
-## Mac App Store (not pursuing)
-
-GitHub Releases are the distribution path (Developer ID + notarized
-`release.yml`). Apple will not grant the sandbox temporary exceptions the
-store binary needs to read other tools’ logins (Guideline 2.4.5(i)).
-
-`./tools/mas-build.sh` and `store/APP_STORE.md` remain in the repo in case that
-changes. Do not ship MAS-sandboxed entitlements on the notarized `.dmg`.
 

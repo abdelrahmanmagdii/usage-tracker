@@ -1,205 +1,109 @@
 //! OpenCode Go usage provider.
 //!
 //! OpenCode Go is the subscription plan with 5-hour / weekly / monthly quota
-//! windows. The official endpoint is `GET /zen/go/v1/usage`, authenticated with
-//! the API key OpenCode already stores in `auth.json`. Zen (prepaid balance)
+//! windows. The documented endpoint is `GET /inference/go/v1/usage`,
+//! authenticated with the API key OpenCode already stores in `auth.json`. Zen (prepaid balance)
 //! is intentionally not tracked — it has no comparable quota API.
 //!
 //! Access is read-only: the key is never written or sent anywhere except
 //! `opencode.ai`.
 
-use std::sync::Arc;
+use serde_json::Value;
 
-use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{Mutex, RwLock};
-
-use crate::accounts::{self, Source};
-use crate::codex::process::ConnectionState;
+use crate::accounts::{self, ActiveSource, Source};
+use crate::meter_core::{Fetch, Outcome, PolledMeter, Usage};
 use crate::provider::{
-    finite_f64, http_client, now_unix_seconds, parse_reset_timestamp, rate_limits_map,
-    window_snapshot, ProviderState,
+    finite_f64, http_client, parse_reset_timestamp, rate_limits_map, window_snapshot, ProviderState,
 };
-use crate::tray;
+use crate::registry::Provider;
 
-const USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
+const USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 /// Catalog ids OpenCode uses for the Go subscription in `auth.json`.
 const GO_PROVIDER_IDS: &[&str] = &["opencode-go", "opencode.go"];
 
-#[derive(Clone)]
-pub struct OpenCodeManager {
-    app: AppHandle,
-    state: Arc<RwLock<ProviderState>>,
+pub type OpenCodeManager = PolledMeter<OpenCodeFetch>;
+
+pub struct OpenCodeFetch {
     client: reqwest::Client,
-    refresh_lock: Arc<Mutex<()>>,
 }
 
-impl OpenCodeManager {
-    pub fn new(app: AppHandle) -> Self {
+impl Default for OpenCodeFetch {
+    fn default() -> Self {
         Self {
-            app,
-            state: Arc::new(RwLock::new(crate::demo::initial_opencode())),
             client: http_client(),
-            refresh_lock: Arc::new(Mutex::new(())),
         }
     }
+}
 
-    pub async fn snapshot(&self) -> ProviderState {
-        self.state.read().await.clone()
+impl Fetch for OpenCodeFetch {
+    const PROVIDER: Provider = Provider::OpenCode;
+    const PROFILE_NAME: &'static str = "OpenCode";
+
+    fn initial_state() -> ProviderState {
+        crate::demo::initial_opencode()
     }
 
-    pub async fn refresh(&self) -> Result<ProviderState, String> {
-        if crate::demo::enabled() {
-            return Ok(self.snapshot().await);
-        }
-        if !self
-            .app
-            .state::<crate::prefs::PrefsStore>()
-            .get()
-            .is_visible(crate::prefs::PROVIDER_OPENCODE)
-        {
-            return Ok(self.snapshot().await);
-        }
-
-        let _guard = self.refresh_lock.lock().await;
-        let source = accounts::active(&self.app, "opencode");
-        if source.source == Source::Unavailable {
-            self.set_connection(
-                ConnectionState::CliNotFound,
-                Some(
-                    source
-                        .problem
-                        .clone()
-                        .unwrap_or_else(|| "The selected OpenCode profile is unavailable".into()),
-                ),
-            )
-            .await;
-            return Ok(self.snapshot().await);
-        }
+    async fn fetch(&self, source: &ActiveSource, _user: bool) -> Outcome {
         let missing_login = match source.source {
             Source::Default => "No OpenCode Go login was found on this computer".to_owned(),
             _ => format!("No OpenCode Go login was found for “{}”.", source.label),
         };
         let key = match load_go_key(&source.source).await {
             CredentialRead::Found(key) => key,
-            CredentialRead::Absent => {
-                self.set_connection(ConnectionState::CliNotFound, Some(missing_login))
-                    .await;
-                return Ok(self.snapshot().await);
-            }
+            CredentialRead::Absent => return Outcome::Missing(missing_login),
             CredentialRead::Unavailable(message) => {
-                let snapshot = self.snapshot().await;
-                if !crate::provider::keep_last_meter(
-                    snapshot.connection,
-                    snapshot.updated_at.is_some(),
-                ) {
-                    self.set_connection(ConnectionState::CliNotFound, Some(missing_login))
-                        .await;
-                    return Ok(self.snapshot().await);
+                return Outcome::Unreadable {
+                    message,
+                    hide_with: Some(missing_login),
                 }
-                self.set_connection(ConnectionState::Error, Some(message.clone()))
-                    .await;
-                return Err(message);
             }
         };
 
-        let response = self
-            .client
-            .get(USAGE_URL)
-            .bearer_auth(&key)
-            .send()
-            .await
-            .map_err(|error| format!("OpenCode Go usage request failed: {error}"));
-        let response = match response {
+        let response = match self.client.get(USAGE_URL).bearer_auth(&key).send().await {
             Ok(response) => response,
-            Err(message) => {
-                self.set_connection(ConnectionState::Error, Some(message.clone()))
-                    .await;
-                return Err(message);
+            Err(error) => {
+                return Outcome::Failed(format!("OpenCode Go usage request failed: {error}"))
             }
         };
 
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            self.set_connection(
-                ConnectionState::NotAuthenticated,
-                Some("OpenCode rejected the stored Go key. Sign in again with `/connect` and choose OpenCode Go.".into()),
-            )
-            .await;
-            return Ok(self.snapshot().await);
+            return Outcome::SignedOut("OpenCode rejected the stored Go key. Sign in again with `/connect` and choose OpenCode Go.".into());
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            self.set_connection(
-                ConnectionState::CliNotFound,
-                Some("This OpenCode login is not an OpenCode Go subscription.".into()),
-            )
-            .await;
-            return Ok(self.snapshot().await);
+            return Outcome::Missing(
+                "This OpenCode login is not an OpenCode Go subscription.".into(),
+            );
         }
         if !status.is_success() {
-            let message = format!("OpenCode Go usage endpoint returned HTTP {status}");
-            self.set_connection(ConnectionState::Error, Some(message.clone()))
-                .await;
-            return Err(message);
+            return Outcome::Failed(format!("OpenCode Go usage endpoint returned HTTP {status}"));
         }
 
         let payload: Value = match response.json().await {
             Ok(payload) => payload,
             Err(error) => {
-                let message = format!("OpenCode Go usage response was not valid JSON: {error}");
-                self.set_connection(ConnectionState::Error, Some(message.clone()))
-                    .await;
-                return Err(message);
+                return Outcome::Failed(format!(
+                    "OpenCode Go usage response was not valid JSON: {error}"
+                ))
             }
         };
 
         let Some(rate_limits) = normalize_usage(&payload) else {
-            let message = "OpenCode Go did not report any quota windows".to_owned();
-            self.set_connection(ConnectionState::Error, Some(message.clone()))
-                .await;
-            return Err(message);
+            return Outcome::Failed("OpenCode Go did not report any quota windows".to_owned());
         };
 
-        let context = accounts::context_from(
-            "opencode",
-            &source,
-            Some(&accounts::credential_stable(&key)),
-            None,
-        );
-        {
-            let mut state = self.state.write().await;
-            state.connection = ConnectionState::Connected;
-            state.diagnostic = None;
-            state.account = Some(context.apply(json!({ "type": "api", "planType": "go" })));
-            state.rate_limits = Some(rate_limits.clone());
-            state.updated_at = Some(now_unix_seconds());
-        }
-        if let Some(alerts) = self.app.try_state::<crate::alerts::UsageAlerts>() {
-            alerts
-                .observe_for(&self.app, "OpenCode Go", &source, &context, &rate_limits)
-                .await;
-        }
-        self.emit_state().await;
-        Ok(self.snapshot().await)
-    }
-
-    async fn set_connection(&self, connection: ConnectionState, diagnostic: Option<String>) {
-        {
-            let mut state = self.state.write().await;
-            if connection == ConnectionState::CliNotFound {
-                crate::provider::conceal_provider(&mut state, diagnostic);
-            } else {
-                state.connection = connection;
-                state.diagnostic = diagnostic;
-            }
-        }
-        self.emit_state().await;
-    }
-
-    async fn emit_state(&self) {
-        let state = self.snapshot().await;
-        let _ = self.app.emit("opencode://state", state);
-        tray::refresh_unified_tray(&self.app).await;
+        Outcome::Usage(Usage {
+            context: accounts::context_from(
+                "opencode",
+                source,
+                Some(&accounts::credential_stable(&key)),
+                None,
+            ),
+            account_type: "api",
+            plan: Some("go".to_owned()),
+            rate_limits,
+            at: None,
+        })
     }
 }
 
@@ -325,7 +229,14 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
             || window
                 .get("status")
                 .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status, "rate_limited" | "blocked" | "exceeded"))
+                .is_some_and(|status| {
+                    // `rate-limited` is the documented value; the rest are
+                    // kept for older responses.
+                    matches!(
+                        status,
+                        "rate-limited" | "rate_limited" | "blocked" | "exceeded"
+                    )
+                })
         {
             snapshot.insert("rateLimitReachedType".into(), Value::from("limit_reached"));
         }
@@ -344,6 +255,7 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn go_key(raw: &str) -> Option<String> {
         match classify_auth_json(raw.as_bytes()) {
@@ -436,6 +348,26 @@ mod tests {
         let windows = crate::tray::collect_windows(Some(&normalized));
         let labels: Vec<&str> = windows.iter().map(|window| window.label.as_str()).collect();
         assert_eq!(labels, vec!["5-hour", "Weekly", "Monthly"]);
+    }
+
+    #[test]
+    fn the_documented_rate_limited_status_marks_the_limit_reached() {
+        let payload = json!({
+            "usage": {
+                "rolling": { "status": "rate-limited", "percent": 62, "resetsAt": "2026-08-13T16:27:38Z" },
+                "weekly": { "status": "ok", "percent": 40, "resetsAt": "2026-08-17T00:00:00Z" }
+            }
+        });
+        let normalized = normalize_usage(&payload).expect("windows");
+        let by_id = normalized
+            .get("rateLimitsByLimitId")
+            .and_then(Value::as_object)
+            .expect("map");
+        assert_eq!(
+            by_id["rolling"].get("rateLimitReachedType"),
+            Some(&json!("limit_reached"))
+        );
+        assert!(by_id["weekly"].get("rateLimitReachedType").is_none());
     }
 
     #[test]

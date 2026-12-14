@@ -21,9 +21,9 @@ describe("time helpers on malformed input", () => {
     expect(formatLeadTime(30 * 86_400_000)).toBe("30 days");
   });
 
-  it("flags a reading stale at exactly fifteen minutes", () => {
-    expect(freshness(now / 1_000 - 15 * 60 + 1, now)?.stale).toBe(false);
-    expect(freshness(now / 1_000 - 15 * 60, now)?.stale).toBe(true);
+  it("flags a reading stale at exactly thirty minutes, two background checks", () => {
+    expect(freshness(now / 1_000 - 30 * 60 + 1, now)?.stale).toBe(false);
+    expect(freshness(now / 1_000 - 30 * 60, now)?.stale).toBe(true);
   });
 });
 
@@ -100,9 +100,9 @@ describe("formatLocalReset", () => {
 
 describe("isLiveReading", () => {
   const now = Date.parse("2026-11-05T15:00:00Z");
-  it("is live only when connected with a reading under 15 minutes old", () => {
+  it("is live only when connected with a reading under 30 minutes old", () => {
     expect(isLiveReading("connected", now / 1000 - 60, now)).toBe(true);
-    expect(isLiveReading("connected", now / 1000 - 15 * 60, now)).toBe(false);
+    expect(isLiveReading("connected", now / 1000 - 30 * 60, now)).toBe(false);
     expect(isLiveReading("error", now / 1000 - 60, now)).toBe(false);
     expect(isLiveReading("not_authenticated", now / 1000 - 60, now)).toBe(false);
     expect(isLiveReading("connected", undefined, now)).toBe(false);

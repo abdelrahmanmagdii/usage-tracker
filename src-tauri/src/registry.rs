@@ -23,7 +23,7 @@ use crate::claude::ClaudeManager;
 use crate::codex::process::{CodexManager, ConnectionState};
 use crate::cursor::CursorManager;
 use crate::devin::DevinManager;
-use crate::gemini::GeminiManager;
+use crate::meter_core::{Fetch, PolledMeter};
 use crate::opencode::OpenCodeManager;
 use crate::provider::now_unix_seconds;
 
@@ -35,7 +35,6 @@ pub enum Provider {
     OpenCode,
     Devin,
     Antigravity,
-    Gemini,
 }
 
 /// Everything static about a provider, kept in one row so a new provider is
@@ -54,14 +53,13 @@ pub struct ProviderInfo {
 
 impl Provider {
     /// Display order everywhere: the tray title, menus, and the picker.
-    pub const ALL: [Provider; 7] = [
+    pub const ALL: [Provider; 6] = [
         Provider::Codex,
         Provider::Claude,
         Provider::Cursor,
         Provider::OpenCode,
         Provider::Devin,
         Provider::Antigravity,
-        Provider::Gemini,
     ];
 
     pub const fn info(self) -> ProviderInfo {
@@ -101,12 +99,6 @@ impl Provider {
                 display_name: "Antigravity",
                 tray_id: "provider-antigravity",
                 color: [66.0, 133.0, 244.0], // blue
-            },
-            Provider::Gemini => ProviderInfo {
-                key: crate::prefs::PROVIDER_GEMINI,
-                display_name: "Gemini CLI",
-                tray_id: "provider-gemini",
-                color: [203.0, 88.0, 192.0], // magenta
             },
         }
     }
@@ -177,12 +169,21 @@ fn to_json(state: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(state).map_err(|error| error.to_string())
 }
 
-/// Meters refresh when their data is older than this.
-pub const STALE_AFTER_SECS: u64 = 5 * 60;
-/// Steady-state spacing between refresh attempts, so a healthy meter cannot
-/// hammer its backend.
-pub const MIN_RETRY_SECS: u64 = 4 * 60;
-/// Spacing after the first failed attempt. A denied keychain prompt or a
+/// Spacing between background checks of every polled read (Codex, the
+/// Claude probe, `agy usage`, OpenCode Go, Cursor, Devin). Status-line
+/// reports arrive between checks; opening the popover and Refresh check
+/// sooner.
+pub const BACKGROUND_EVERY_SECS: u64 = 15 * 60;
+/// Meters refresh when their data is older than this. A status line that
+/// reported this recently also counts as live.
+pub const STALE_AFTER_SECS: u64 = BACKGROUND_EVERY_SECS;
+/// Steady-state spacing between refresh attempts, and the ceiling failures
+/// back off to, so a meter never checks its backend more often than the
+/// background interval once a run of failures is past its first retries.
+pub const MIN_RETRY_SECS: u64 = BACKGROUND_EVERY_SECS;
+/// Opening the popover re-checks a meter whose data is older than this.
+pub const OPEN_REFRESH_AFTER_SECS: u64 = 60;
+/// Spacing after the first failed attempt. A CLI that was busy or a
 /// dropped network call recovers on the next watchdog tick instead of leaving
 /// the meter wrong (or hidden) for minutes.
 pub const FIRST_RETRY_SECS: u64 = 30;
@@ -294,13 +295,21 @@ pub trait Meter: Send + Sync + 'static {
     /// The full snapshot, as the renderer receives it.
     fn state_json(&self) -> BoxFuture<'_, Result<Value, String>>;
 
-    /// A background refresh: startup, the watchdog, and the tray's Refresh
-    /// item. Never shows a credential prompt.
+    /// A background refresh: startup and the watchdog. Never shows a
+    /// credential prompt.
     fn background_refresh(&self) -> BoxFuture<'_, ()>;
 
-    /// The renderer's Retry button. Providers that read the keychain may show
-    /// its sheet once here.
+    /// The renderer's Retry button (and status-line Connect).
     fn user_refresh(&self) -> BoxFuture<'_, Result<Value, String>>;
+
+    /// Any other user action: opening the popover, the tray's Refresh,
+    /// turning the meter on. Runs at the user's pace (even while they are
+    /// away) but never connects a status line.
+    fn refresh_for_user(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.user_refresh().await;
+        })
+    }
 
     /// The first refresh after launch.
     fn startup(&self) -> BoxFuture<'_, ()> {
@@ -340,7 +349,7 @@ impl Meter for CodexManager {
     }
 
     fn background_refresh(&self) -> BoxFuture<'_, ()> {
-        // Codex's App Server can exit; a refresh relaunches it when needed.
+        // Codex's App Server runs only around a check; a refresh starts it.
         Box::pin(async move {
             let _ = self.refresh_or_start().await;
         })
@@ -378,6 +387,12 @@ impl Meter for ClaudeManager {
 
     fn user_refresh(&self) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
+    }
+
+    fn refresh_for_user(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = ClaudeManager::refresh_for_user(self).await;
+        })
     }
 
     /// A short tick: Claude Code's status line writes new usage to a local
@@ -426,6 +441,12 @@ impl Meter for AntigravityManager {
         Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
     }
 
+    fn refresh_for_user(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = AntigravityManager::refresh_for_user(self).await;
+        })
+    }
+
     fn trigger(
         &self,
         _now: u64,
@@ -444,56 +465,116 @@ impl Meter for AntigravityManager {
     }
 }
 
-/// Providers with nothing beyond `snapshot()` and `refresh()`.
-macro_rules! plain_meter {
-    ($manager:ty, $provider:expr) => {
-        impl Meter for $manager {
-            fn provider(&self) -> Provider {
-                $provider
-            }
+/// Cursor, Devin and OpenCode Go: one impl for every meter on the shared core.
+impl<F: Fetch> Meter for PolledMeter<F> {
+    fn provider(&self) -> Provider {
+        F::PROVIDER
+    }
 
-            fn reading(&self) -> BoxFuture<'_, Reading> {
-                Box::pin(async move { reading_of!(self.snapshot().await) })
-            }
+    fn reading(&self) -> BoxFuture<'_, Reading> {
+        Box::pin(async move { reading_of!(self.snapshot().await) })
+    }
 
-            fn state_json(&self) -> BoxFuture<'_, Result<Value, String>> {
-                Box::pin(async move { to_json(self.snapshot().await) })
-            }
+    fn state_json(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move { to_json(self.snapshot().await) })
+    }
 
-            fn background_refresh(&self) -> BoxFuture<'_, ()> {
-                Box::pin(async move {
-                    let _ = self.refresh().await;
-                })
-            }
+    fn background_refresh(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.refresh().await;
+        })
+    }
 
-            fn user_refresh(&self) -> BoxFuture<'_, Result<Value, String>> {
-                Box::pin(async move { self.refresh().await.and_then(to_json) })
+    fn user_refresh(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move { self.refresh_from_user().await.and_then(to_json) })
+    }
+
+    fn trigger(
+        &self,
+        _now: u64,
+        _updated_at: Option<u64>,
+        _schedule: Schedule,
+        _due: bool,
+    ) -> BoxFuture<'_, Trigger> {
+        Box::pin(async move {
+            if self.source_changed().await {
+                Trigger::LoginChanged
+            } else {
+                Trigger::None
             }
-        }
-    };
+        })
+    }
 }
 
-plain_meter!(CursorManager, Provider::Cursor);
-plain_meter!(OpenCodeManager, Provider::OpenCode);
-plain_meter!(DevinManager, Provider::Devin);
-plain_meter!(GeminiManager, Provider::Gemini);
-
 /// Every provider's manager, in `Provider::ALL` order.
-pub struct Meters(Vec<Arc<dyn Meter>>);
+pub struct Meters {
+    meters: Vec<Arc<dyn Meter>>,
+    /// When opening the popover last re-checked each meter, so opening it
+    /// again and again does not re-check a meter that has no data to show.
+    opened_at: std::sync::Mutex<[u64; Provider::ALL.len()]>,
+}
 
 impl Meters {
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Meter>> {
-        self.0.iter()
+        self.meters.iter()
     }
 
     pub fn get(&self, provider: Provider) -> &Arc<dyn Meter> {
-        &self.0[provider.index()]
+        &self.meters[provider.index()]
+    }
+
+    /// Records an open-time check of `provider` if one is due.
+    fn open_check_due(&self, provider: Provider, updated_at: Option<u64>, now: u64) -> bool {
+        let mut opened = self
+            .opened_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut opened[provider.index()];
+        if !open_refresh_due(updated_at, *slot, now) {
+            return false;
+        }
+        *slot = now;
+        true
+    }
+}
+
+/// Whether opening the popover re-checks a meter: its data (or, with none,
+/// the last open-time check) is older than `OPEN_REFRESH_AFTER_SECS`.
+fn open_refresh_due(updated_at: Option<u64>, last_open_check: u64, now: u64) -> bool {
+    let old = |at: u64| now.saturating_sub(at) >= OPEN_REFRESH_AFTER_SECS;
+    updated_at.is_none_or(old) && old(last_open_check)
+}
+
+/// Opening the popover re-checks every shown meter whose data is more than a
+/// minute old, at the user's pace: each provider's own minimum still holds.
+pub fn refresh_on_open(app: &AppHandle) {
+    let Some(meters) = app.try_state::<Meters>() else {
+        return;
+    };
+    let prefs = app.state::<crate::prefs::PrefsStore>().get();
+    let now = now_unix_seconds();
+    for meter in meters.iter() {
+        let provider = meter.provider();
+        if !prefs.is_visible(provider.key()) {
+            continue;
+        }
+        let meter = meter.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let updated_at = meter.reading().await.updated_at;
+            let due = app
+                .try_state::<Meters>()
+                .is_some_and(|meters| meters.open_check_due(provider, updated_at, now));
+            if due {
+                meter.refresh_for_user().await;
+            }
+        });
     }
 }
 
 /// Builds one provider's manager and also manages it under its concrete type,
-/// which the per-provider commands and a few provider-specific paths (Codex
-/// shutdown, Claude's refresh on open) still look up.
+/// which a few provider-specific paths (the status-line Disconnect commands,
+/// Codex shutdown, Claude's refresh on open) still look up.
 fn create_meter(app: &App, provider: Provider) -> Arc<dyn Meter> {
     fn managed<M: Meter + Clone>(app: &App, manager: M) -> Arc<dyn Meter> {
         app.manage(manager.clone());
@@ -507,7 +588,6 @@ fn create_meter(app: &App, provider: Provider) -> Arc<dyn Meter> {
         Provider::OpenCode => managed(app, OpenCodeManager::new(handle)),
         Provider::Devin => managed(app, DevinManager::new(handle)),
         Provider::Antigravity => managed(app, AntigravityManager::new(handle)),
-        Provider::Gemini => managed(app, GeminiManager::new(handle)),
     }
 }
 
@@ -518,7 +598,10 @@ pub fn install(app: &App) {
         .into_iter()
         .map(|provider| create_meter(app, provider))
         .collect();
-    app.manage(Meters(meters));
+    app.manage(Meters {
+        meters,
+        opened_at: std::sync::Mutex::new([0; Provider::ALL.len()]),
+    });
 }
 
 /// Kicks off each provider's first refresh and its staleness watchdog.
@@ -551,6 +634,11 @@ fn spawn_watchdog(meter: Arc<dyn Meter>) {
             let before = meter.reading().await.updated_at;
             let due = schedule.due(now, before);
             let trigger = meter.trigger(now, before, schedule, due).await;
+            // Nobody is looking: the next tick after they are back checks.
+            // A tool's own report (a status line write) is still read.
+            if trigger == Trigger::None && crate::platform::user_away() {
+                continue;
+            }
             if !schedule.begin(now, before, trigger) {
                 continue;
             }
@@ -571,9 +659,12 @@ mod tests {
         assert_eq!(retry_after_secs(1), FIRST_RETRY_SECS);
         assert_eq!(retry_after_secs(2), 60);
         assert_eq!(retry_after_secs(3), 120);
-        // The backoff never exceeds the healthy cadence, so a session only
-        // Claude Code can renew is not polled harder than before.
-        assert_eq!(retry_after_secs(4), MIN_RETRY_SECS);
+        assert_eq!(retry_after_secs(4), 240);
+        assert_eq!(retry_after_secs(5), 480);
+        // The backoff never exceeds the background interval, so a session
+        // only Claude Code can renew is not polled harder than a healthy meter.
+        assert_eq!(retry_after_secs(6), MIN_RETRY_SECS);
+        assert_eq!(MIN_RETRY_SECS, BACKGROUND_EVERY_SECS);
         assert_eq!(retry_after_secs(u32::MAX), MIN_RETRY_SECS);
     }
 
@@ -640,6 +731,40 @@ mod tests {
     }
 
     #[test]
+    fn a_healthy_meter_is_checked_once_per_background_interval() {
+        let start = 1_000_000;
+        let mut schedule = Schedule::starting_at(start);
+        schedule.finish(true);
+        // Data read at the start stays fresh until the interval has passed.
+        let mut now = start;
+        while now < start + BACKGROUND_EVERY_SECS - DEFAULT_TICK_SECS {
+            now += DEFAULT_TICK_SECS;
+            assert!(!schedule.begin(now, Some(start), Trigger::None), "{now}");
+        }
+        now += DEFAULT_TICK_SECS;
+        assert!(schedule.begin(now, Some(start), Trigger::None));
+        // The menu bar does not call it stale while it waits for that check.
+        assert!(crate::tray::stale_age(Some(start), now).is_none());
+    }
+
+    #[test]
+    fn opening_the_popover_rechecks_only_data_older_than_a_minute() {
+        let now = 1_000_000;
+        assert!(!open_refresh_due(Some(now - 30), 0, now));
+        assert!(open_refresh_due(
+            Some(now - OPEN_REFRESH_AFTER_SECS),
+            0,
+            now
+        ));
+        // A meter with nothing to show is re-checked at most once a minute.
+        assert!(open_refresh_due(None, 0, now));
+        assert!(!open_refresh_due(None, now - 10, now));
+        assert!(open_refresh_due(None, now - OPEN_REFRESH_AFTER_SECS, now));
+        // Old data, but the popover was just opened: no second check.
+        assert!(!open_refresh_due(Some(now - 3_600), now - 5, now));
+    }
+
+    #[test]
     fn a_rewritten_login_refreshes_at_once_from_a_clean_slate() {
         let now = 1_000_000;
         let mut schedule = Schedule {
@@ -668,7 +793,6 @@ mod tests {
                 crate::prefs::PROVIDER_OPENCODE,
                 crate::prefs::PROVIDER_DEVIN,
                 crate::prefs::PROVIDER_ANTIGRAVITY,
-                crate::prefs::PROVIDER_GEMINI,
             ]
         );
         for (index, provider) in Provider::ALL.into_iter().enumerate() {

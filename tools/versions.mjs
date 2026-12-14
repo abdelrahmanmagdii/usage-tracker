@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // One release version lives in six fields across five files. This keeps
-// them in step. The Homebrew casks are deliberately not listed: they pin a
+// them in step. The Homebrew cask is deliberately not listed: it pins a
 // published installer and are updated by `tools/packages.mjs cask` only after
 // a release is public.
 //

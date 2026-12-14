@@ -34,9 +34,9 @@ impl ResetRadar {
 }
 
 /// How old a meter's numbers may get before the menu bar admits they are old.
-/// Refreshes are attempted every few minutes, so this is several missed cycles
-/// rather than a single hiccup.
-pub const TRAY_STALE_AFTER_SECS: u64 = 15 * 60;
+/// Background checks run every `BACKGROUND_EVERY_SECS`, so this is a missed
+/// check rather than the normal wait for the next one.
+pub const TRAY_STALE_AFTER_SECS: u64 = 2 * crate::registry::BACKGROUND_EVERY_SECS;
 
 /// Age of a meter's numbers once they count as stale, or `None` while they are
 /// still current (or while the meter has never had any).
@@ -101,7 +101,7 @@ fn toggle_main_window(app: &AppHandle) {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
-            crate::claude::refresh_on_open(app);
+            crate::registry::refresh_on_open(app);
         }
     }
 }
@@ -819,8 +819,9 @@ fn provider_tooltip(view: &ProviderView, now: u64) -> String {
     }
 }
 
-/// Refreshes every visible provider. Each runs on its own task, so one slow
-/// or timing-out backend does not hold the others behind it.
+/// The tray's Refresh item: refreshes every visible provider as a user
+/// action. Each runs on its own task, so one slow or timing-out backend does
+/// not hold the others behind it.
 pub fn refresh_all_providers(app: &AppHandle) {
     let prefs = app.state::<PrefsStore>().get();
     for provider in Provider::ALL {
@@ -830,7 +831,8 @@ pub fn refresh_all_providers(app: &AppHandle) {
     }
 }
 
-/// A background refresh of one provider, e.g. right after it is shown again.
+/// Refreshes one provider at the user's pace (the tray's Refresh, or the
+/// user turning it back on): it runs even while they are away.
 pub fn refresh_provider(app: &AppHandle, provider: Provider) {
     let Some(meter) = app
         .try_state::<Meters>()
@@ -839,7 +841,7 @@ pub fn refresh_provider(app: &AppHandle, provider: Provider) {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        meter.background_refresh().await;
+        meter.refresh_for_user().await;
     });
 }
 
@@ -1304,8 +1306,8 @@ mod tests {
 
     #[test]
     fn every_showing_tool_gets_its_own_bar() {
-        // All seven tools in the title used to fall through to the four-slot
-        // layout, dropping the last three colors from the icon.
+        // Every tool in the title used to fall through to the four-slot
+        // layout, dropping the last colors from the icon.
         for count in 1..=Provider::ALL.len() + 2 {
             let slots = bar_slots(count);
             assert_eq!(slots.len(), count.max(1), "{count} tools");
@@ -1320,16 +1322,13 @@ mod tests {
 
         let icon = combined_tray_icon(&Provider::ALL);
         let rgba = icon.rgba();
-        let (x0, x1, _, bottom) = *bar_slots(7).last().unwrap();
+        let (x0, x1, _, bottom) = *bar_slots(Provider::ALL.len()).last().unwrap();
         let x = ((x0 + x1) / 2.0) as usize;
         let y = bottom as usize - 2;
-        let gemini = &rgba[(y * 20 + x) * 4..(y * 20 + x) * 4 + 4];
-        assert!(gemini[3] > 200);
-        let color = Provider::Gemini.info().color;
-        assert_eq!(
-            gemini[..3],
-            [color[0] as u8, color[1] as u8, color[2] as u8]
-        );
+        let last = &rgba[(y * 20 + x) * 4..(y * 20 + x) * 4 + 4];
+        assert!(last[3] > 200);
+        let color = Provider::ALL[Provider::ALL.len() - 1].info().color;
+        assert_eq!(last[..3], [color[0] as u8, color[1] as u8, color[2] as u8]);
     }
 
     fn reading(connection: ConnectionState) -> Reading {

@@ -40,17 +40,6 @@ pub fn http_client() -> reqwest::Client {
         .expect("reqwest client construction is infallible with these options")
 }
 
-/// A client that never follows redirects, for requests whose body carries a
-/// credential: a redirect would re-send it to a host the user never approved.
-pub fn http_client_no_redirect() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("usagebar/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("reqwest client construction is infallible with these options")
-}
-
 pub fn now_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,7 +97,7 @@ pub fn rate_limits_map(entries: Vec<(String, Value)>) -> Value {
 
 /// An unreadable credential store keeps the last meter only while that meter
 /// is still on screen. A provider already marked missing stays hidden, so a
-/// later Keychain failure cannot bring it back as a status error.
+/// later read failure cannot bring it back as a status error.
 pub fn keep_last_meter(connection: ConnectionState, has_shown_usage: bool) -> bool {
     connection != ConnectionState::CliNotFound && has_shown_usage
 }

@@ -148,30 +148,6 @@ function antigravityPreview(): CodexBackendState {
     },
   };
 }
-function geminiPreview(): CodexBackendState {
-  const now = Date.now() / 1000;
-  return {
-    connection: "connected",
-    updatedAt: Math.floor(Date.now() / 1_000),
-    account: { type: "oauth", planType: "Free" },
-    rateLimits: {
-      rateLimitsByLimitId: {
-        "gemini-pro": {
-          limitId: "gemini-pro",
-          windowLabel: "Pro models",
-          limitName: "Gemini Pro",
-          primary: { usedPercent: 38, resetsAt: now + 11 * 3_600 },
-        },
-        "gemini-flash": {
-          limitId: "gemini-flash",
-          windowLabel: "Flash models",
-          limitName: "Gemini Flash",
-          secondary: { usedPercent: 12, resetsAt: now + 11 * 3_600 },
-        },
-      },
-    },
-  };
-}
 
 export type MeterId = Exclude<ProviderId, "codex">;
 
@@ -183,7 +159,6 @@ const PREVIEWS: Record<MeterId, () => CodexBackendState> = {
   opencode: opencodePreview,
   devin: devinPreview,
   antigravity: antigravityPreview,
-  gemini: geminiPreview,
 };
 
 const CHANNELS = Object.fromEntries(
@@ -212,8 +187,4 @@ export function useDevinMeter() {
 
 export function useAntigravityMeter() {
   return useMeter("antigravity");
-}
-
-export function useGeminiMeter() {
-  return useMeter("gemini");
 }

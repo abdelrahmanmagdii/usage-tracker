@@ -5,8 +5,6 @@ dist/
 target/
 src-tauri/target/
 src-tauri/gen/
-src-tauri/Entitlements.mas.generated.plist
-src-tauri/embedded.provisionprofile
 
 # Local-only files — never publish
 .backups/
@@ -19,3 +17,7 @@ fill.log
 
 # Simulation harness output (npm run sim:shots / sim:linux)
 sim-shots/
+
+# Local signing files from an old App Store experiment — never commit
+src-tauri/Entitlements.mas.generated.plist
+src-tauri/embedded.provisionprofile

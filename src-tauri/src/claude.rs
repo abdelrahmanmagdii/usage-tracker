@@ -19,18 +19,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::accounts::{self, AccountContext, ActiveSource, Source};
 use crate::codex::process::ConnectionState;
 use crate::official_cli::ClaudeUsage;
 use crate::provider::{now_unix_seconds, parse_reset_timestamp, window_snapshot};
+use crate::registry::Provider;
 use crate::statusline::{
     modified_millis, read_settings, read_snapshot, statusline_command, statusline_entry,
     write_settings,
 };
-use crate::tray;
 
 /// First argument that turns the UsageBar executable into Claude Code's status
 /// line command instead of starting the app.
@@ -38,15 +38,17 @@ pub const STATUSLINE_FLAG: &str = "--claude-statusline";
 /// Passes Claude Code's JSON through to the user's own status line command.
 const TEE_FLAG: &str = "--tee";
 const TOOL: &str = "claude";
-/// Spacing between background usage checks: the same cadence the meter has
-/// always polled at. Failures back off up to `PROBE_MAX_SECS`.
-const PROBE_EVERY_SECS: u64 = crate::registry::MIN_RETRY_SECS;
+/// Spacing between background usage checks: the background interval every
+/// polled meter shares. Failures back off up to `PROBE_MAX_SECS`.
+const PROBE_EVERY_SECS: u64 = crate::registry::BACKGROUND_EVERY_SECS;
 const PROBE_MAX_SECS: u64 = 60 * 60;
-/// A Retry or Connect click may check again this soon.
+/// A user action (Retry, Connect, opening the popover) may check again this
+/// soon.
 const PROBE_USER_MIN_SECS: u64 = 30;
 /// While the status line reports live, a check this recent is enough for the
-/// plan name and the per-model windows it does not carry.
-const PROBE_WHILE_LIVE_SECS: u64 = 15 * 60;
+/// plan name and the per-model windows it does not carry. Longer than the
+/// background interval, so a live status line means fewer checks.
+const PROBE_WHILE_LIVE_SECS: u64 = 60 * 60;
 const PROBE_PACE: crate::official_cli::CheckPace = crate::official_cli::CheckPace {
     every: PROBE_EVERY_SECS,
     max: PROBE_MAX_SECS,
@@ -131,13 +133,19 @@ impl ClaudeManager {
     }
 
     pub async fn refresh(&self) -> Result<ClaudeState, String> {
-        self.refresh_inner(false).await
+        self.refresh_inner(false, false).await
     }
 
     /// User-initiated refresh (Retry / Connect): also adds UsageBar to Claude
     /// Code's status line when it is not there yet.
     pub async fn refresh_from_user(&self) -> Result<ClaudeState, String> {
-        self.refresh_inner(true).await
+        self.refresh_inner(true, true).await
+    }
+
+    /// Asks Claude Code at the user's pace without connecting the status
+    /// line: opening the popover, the tray's Refresh, turning the meter on.
+    pub async fn refresh_for_user(&self) -> Result<ClaudeState, String> {
+        self.refresh_inner(false, true).await
     }
 
     /// Takes UsageBar back out of Claude Code's status line, restoring the
@@ -153,14 +161,10 @@ impl ClaudeManager {
         self.refresh().await
     }
 
-    async fn refresh_inner(&self, connect: bool) -> Result<ClaudeState, String> {
-        if crate::demo::enabled()
-            || !self
-                .app
-                .state::<crate::prefs::PrefsStore>()
-                .get()
-                .is_visible(crate::prefs::PROVIDER_CLAUDE)
-        {
+    /// `connect` adds UsageBar to the status line; `user` checks at the
+    /// user's pace (sooner, and even while they are away).
+    async fn refresh_inner(&self, connect: bool, user: bool) -> Result<ClaudeState, String> {
+        if !crate::meter_core::shown(&self.app, Provider::Claude) {
             return Ok(self.snapshot().await);
         }
         let _guard = self.refresh_lock.lock().await;
@@ -189,7 +193,7 @@ impl ClaudeManager {
                 &source,
                 &dir,
                 now,
-                connect,
+                user,
                 statusline.as_ref().map(|(at, _)| *at),
             )
             .await;
@@ -333,13 +337,7 @@ impl ClaudeManager {
 
     async fn emit_state(&self) {
         let state = self.snapshot().await;
-        let _ = self.app.emit("claude://state", state);
-        self.update_tray().await;
-    }
-
-    pub async fn update_tray(&self) {
-        // Every provider shares one menu-bar item; the coordinator reads all.
-        tray::refresh_unified_tray(&self.app).await;
+        crate::meter_core::publish(&self.app, Provider::Claude, &state).await;
     }
 }
 
@@ -750,20 +748,6 @@ fn normalize_limit_entry(
     Some((id, Value::Object(snapshot)))
 }
 
-/// Opening the popover re-reads the saved usage, and asks Claude Code again
-/// only when a check is due.
-pub fn refresh_on_open(app: &AppHandle) {
-    let Some(manager) = app
-        .try_state::<ClaudeManager>()
-        .map(|state| state.inner().clone())
-    else {
-        return;
-    };
-    tauri::async_runtime::spawn(async move {
-        let _ = manager.refresh().await;
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_checks_keep_the_old_polling_pace() {
+    fn usage_checks_keep_the_background_pace() {
         let mut probe = ProbeState::default();
         // The first refresh checks.
         assert!(probe_due(&probe, NOV_18, false, None));

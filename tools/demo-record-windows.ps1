@@ -1,5 +1,6 @@
 # Record the real UsageBar Windows build (dashboard, floating Codex meter, tray).
-# Requires a built NSIS installer or src-tauri/target/release/usagebar.exe.
+# Requires an NSIS installer or src-tauri/target/release/usagebar.exe built
+# with the demo feature (`npm run windows:build -- --features demo`).
 # Launch is --demo / USAGEBAR_DEMO=1, so every meter is sample data.
 param(
   [int]$Seconds = 40

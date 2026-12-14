@@ -2,17 +2,17 @@ name: Tibo Watch
 
 on:
   schedule:
-    # ~every 5 minutes (GitHub's minimum; runs may be delayed under load).
-    # Speed matters: announced resets often land within the hour, and users
-    # want the heads-up while their old quota is still worth burning.
-    - cron: "*/5 * * * *"
+    # Hourly, off the top of the hour when GitHub's scheduler is busiest.
+    # This feed is only the fallback: the app reads the Bluesky relays itself
+    # every few minutes, so speed comes from there.
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Runs every five minutes and can overlap when GitHub delays one. Queue them
-# instead, so two runs never race to push the same feed file.
+# A delayed run can overlap the next one. Queue them instead, so two runs
+# never race to push the same feed file.
 concurrency:
   group: tibo-watch
   cancel-in-progress: false

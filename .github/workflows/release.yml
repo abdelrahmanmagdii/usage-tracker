@@ -207,7 +207,7 @@ jobs:
           dmg="UsageBar_${version}_universal.dmg"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$dmg" --dir "$RUNNER_TEMP"
           node tools/packages.mjs cask "$version" "$RUNNER_TEMP/$dmg"
-          git add Casks/usagebar.rb homebrew-tap/Casks/usagebar.rb
+          git add Casks/usagebar.rb
           if git diff --cached --quiet; then
             echo "cask already up to date"
             exit 0
