@@ -19,6 +19,7 @@ import { Freshness } from "./components/Freshness";
 import { AccountChip } from "./components/AccountChip";
 import { useProviderMeters } from "./hooks/useProviderMeters";
 import { useExpandedProviders } from "./hooks/useExpandedProviders";
+import { hasFirstReading } from "./hooks/useProviderMeter";
 import type { CodexMeter } from "./hooks/useCodexMeter";
 import { NowProvider, WithNow, useNow } from "./hooks/useNow";
 import {
@@ -32,8 +33,8 @@ import {
   type AppPrefs,
 } from "./lib/providers";
 import { useResetEvents } from "./features/tibo-watch/useResetEvents";
-import { codexEvents, eventsForScopes, upcomingReset } from "./features/tibo-watch/provider";
-import { notifyFreshResets } from "./features/tibo-watch/notifications";
+import { codexEvents, eventsForScopes } from "./features/tibo-watch/provider";
+import { notifyDetectedResets } from "./features/tibo-watch/notifications";
 import { formatCountdown, windowDurationLabel } from "./lib/rateLimits";
 import { demoMode } from "./lib/demo";
 import { isLiveReading } from "./lib/time";
@@ -279,6 +280,21 @@ function Popover() {
     };
   }, []);
 
+  // On macOS the window is built hidden whenever the popover opens after a
+  // while closed, and goes on screen once this says the first full frame is
+  // drawn: prefs and every meter's first reading are in (popover.rs). The
+  // answer says the tray's Setup Guide item was chosen while it loaded.
+  const loaded =
+    prefsReady && PROVIDER_CATALOG.every((provider) => hasFirstReading(meters[provider.id].state));
+  useEffect(() => {
+    if (!loaded || !inTauri()) return;
+    void invoke<boolean>("popover_ready")
+      .then((setupGuide) => {
+        if (setupGuide) setOnboarding(true);
+      })
+      .catch(() => undefined);
+  }, [loaded]);
+
   const closeOnboarding = useCallback(() => {
     setOnboarding(false);
     if (inTauri()) void invoke("complete_onboarding").catch(() => undefined);
@@ -297,18 +313,13 @@ function Popover() {
     [resetEvents, activeScopes],
   );
   const codexScopedEvents = useMemo(() => codexEvents(deliverableEvents), [deliverableEvents]);
+  // The backend notifies announcements itself and these detections for us,
+  // with the same record and the same reset-alert switch. Switching alerts
+  // back on sends them again, so what is still fresh goes out.
   useEffect(() => {
-    if (inTauri() && !prefsReady) return;
-    void notifyFreshResets(deliverableEvents, Date.now(), { enabled: prefs.resetAlerts });
+    if (!inTauri() || !prefsReady) return;
+    void notifyDetectedResets(deliverableEvents);
   }, [deliverableEvents, prefs.resetAlerts, prefsReady]);
-  useEffect(() => {
-    if (!inTauri()) return;
-    const upcoming = upcomingReset(codexScopedEvents);
-    const until = upcoming?.occursAt
-      ? Math.floor(Date.parse(upcoming.occursAt) / 1000)
-      : null;
-    void invoke("set_reset_incoming", { until });
-  }, [codexScopedEvents]);
 
   // Esc unwinds the topmost layer first — settings, onboarding — and only
   // then dismisses the popover itself, like any macOS popover.

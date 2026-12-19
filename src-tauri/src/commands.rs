@@ -233,6 +233,9 @@ pub fn set_reset_alerts(app: AppHandle, enabled: bool) -> Result<(), String> {
     app.state::<crate::prefs::PrefsStore>()
         .update(|prefs| prefs.reset_alerts = enabled)?;
     crate::tray::apply_preference_change(&app);
+    if enabled {
+        crate::reset_feed::alerts_enabled(&app);
+    }
     Ok(())
 }
 
@@ -293,23 +296,6 @@ pub fn complete_onboarding(prefs: State<'_, crate::prefs::PrefsStore>) -> Result
         .map(|_| ())
 }
 
-/// The renderer reports when an announced reset is pending (`until` = unix
-/// seconds it lands, `None` to clear); the Codex tray shows ⚡ while pending.
-#[tauri::command]
-pub fn set_reset_incoming(
-    app: AppHandle,
-    radar: State<'_, crate::tray::ResetRadar>,
-    until: Option<u64>,
-) {
-    radar
-        .0
-        .store(until.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-    let manager = app.state::<CodexManager>().inner().clone();
-    tauri::async_runtime::spawn(async move {
-        manager.update_tray().await;
-    });
-}
-
 #[tauri::command]
 pub async fn quit_app(app: AppHandle) {
     let manager = app.state::<CodexManager>().inner().clone();
@@ -321,11 +307,7 @@ pub async fn quit_app(app: AppHandle) {
 /// being the active app, so focus returns to whatever the user was in.
 #[tauri::command]
 pub fn hide_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
-    #[cfg(target_os = "macos")]
-    crate::hide_app();
+    crate::popover::hide(&app);
 }
 
 #[tauri::command]
@@ -430,18 +412,8 @@ pub fn show_codex_widget(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn show_dashboard(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
-        #[cfg(target_os = "macos")]
-        crate::activate_app();
-        if crate::demo::enabled() {
-            crate::demo::place_popover(&window);
-            let _ = window.set_always_on_top(true);
-        }
-        window.show().map_err(|error| error.to_string())?;
-        window.unminimize().map_err(|error| error.to_string())?;
-        window.set_focus().map_err(|error| error.to_string())?;
-        crate::registry::refresh_on_open(&app);
-    }
+    crate::popover::show(&app).map_err(|error| error.to_string())?;
+    crate::registry::refresh_on_open(&app);
     Ok(())
 }
 

@@ -17,6 +17,13 @@ const initialState: CodexBackendState = { connection: "starting" };
 const absentState: CodexBackendState = { connection: "cli_not_found" };
 
 /**
+ * Whether a meter has heard from the backend. Until then it holds the
+ * placeholder above itself, which nothing else ever sets; a "starting"
+ * reading from the backend is a different object.
+ */
+export const hasFirstReading = (state: CodexBackendState): boolean => state !== initialState;
+
+/**
  * True when `next` is an older reading than the one on screen. Both sides
  * need a timestamp: a snapshot without one (a connection change, a missing
  * login) always applies, and so does an equal one, which is how the backend

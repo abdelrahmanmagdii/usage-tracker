@@ -14,6 +14,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "UsageBar",
         "width": 388,
         "height": 560,
@@ -44,7 +45,7 @@
         "style-src": "'self'",
         "img-src": "'self' data:",
         "font-src": "'self'",
-        "connect-src": "'self' ipc: http://ipc.localhost https://raw.githubusercontent.com https://public.api.bsky.app",
+        "connect-src": "'self' ipc: http://ipc.localhost",
         "object-src": "'none'",
         "frame-src": "'none'",
         "base-uri": "'none'",

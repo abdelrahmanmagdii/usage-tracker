@@ -3,6 +3,9 @@ import { windowDurationLabel } from "./rateLimits";
 
 const HISTORY_KEY = "codex-meter.quota-history.v1";
 const EVENT_KEY = "codex-meter.detected-events.v1";
+/** Fired on `window` once a detection is recorded, so the reset list and
+ * its notification pick it up now rather than at the next reopen. */
+export const DETECTED_RESET_EVENT = "usagebar:detected-reset";
 // Six providers × a few windows each fill the cap faster than one did, and
 // the store is only ~60KB of JSON at this size.
 const MAX_HISTORY = 900;
@@ -139,6 +142,9 @@ export function observeBuckets(
     localStorage.setItem(EVENT_KEY, JSON.stringify(detected.slice(-100)));
   } catch {
     /* The live meter is already updated; this sample is simply not kept. */
+  }
+  if (newEvents.length > 0 && typeof window !== "undefined") {
+    window.dispatchEvent(new Event(DETECTED_RESET_EVENT));
   }
   return newEvents;
 }

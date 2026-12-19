@@ -339,8 +339,8 @@ fn report_path() -> Option<PathBuf> {
 /// and the only argument is a path this module built.
 pub fn reveal_report() {
     let Some(path) = report_path().filter(|path| path.is_file()) else {
-        // Deleted while the app was running: the tray's next tick sees the
-        // flag in its menu signature and drops the item.
+        // Deleted while the app was running: the tray repaints after this
+        // call, sees the flag in its menu signature and drops the item.
         REPORT_AVAILABLE.store(false, Ordering::Relaxed);
         return;
     };

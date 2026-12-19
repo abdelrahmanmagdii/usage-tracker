@@ -7,7 +7,8 @@ export type NotificationPermissionState =
   | "unavailable"
   | "unknown";
 
-export type NotificationSource = "test" | "reset";
+/** Reset and usage alerts are posted by the backend; the popover only sends the test. */
+export type NotificationSource = "test";
 
 export type NotificationDeliveryError = {
   source: string;

@@ -81,31 +81,6 @@ pub fn with_incoming_prefix(title: String, incoming: bool) -> String {
     }
 }
 
-fn toggle_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
-            let _ = window.hide();
-            // Same dismissal as the close button: give the menu bar and the
-            // keyboard back to whatever the user was working in.
-            #[cfg(target_os = "macos")]
-            crate::hide_app();
-        } else {
-            // Activate first: dismissal hides the whole application, and a
-            // window ordered in while the app is hidden stays off-screen.
-            #[cfg(target_os = "macos")]
-            crate::activate_app();
-            if crate::demo::enabled() {
-                crate::demo::place_popover(&window);
-                let _ = window.set_always_on_top(true);
-            }
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            crate::registry::refresh_on_open(app);
-        }
-    }
-}
-
 fn quit_from_menu(app: &AppHandle) {
     let handle = app.clone();
     let manager = app.state::<CodexManager>().inner().clone();
@@ -136,8 +111,8 @@ impl Provider {
     }
 }
 
-/// Remembers the menu each tray currently displays so the once-per-second
-/// title tick does not rebuild native menus continuously.
+/// Remembers the menu each tray currently displays so repaints do not rebuild
+/// native menus continuously.
 #[derive(Default)]
 pub struct TrayMenuState(std::sync::Mutex<std::collections::HashMap<&'static str, String>>);
 
@@ -172,6 +147,31 @@ pub struct TrayRenderCache {
     visible: std::sync::Mutex<std::collections::HashMap<&'static str, bool>>,
     labels: std::sync::Mutex<std::collections::HashMap<&'static str, (String, String)>>,
     icons: std::sync::Mutex<std::collections::HashMap<&'static str, String>>,
+    /// What the last full repaint read. Its lock also runs repaints one at a
+    /// time, so an older read that finishes late never replaces a newer one.
+    scene: tokio::sync::Mutex<Option<TrayScene>>,
+}
+
+/// How long the tick may redraw from the last full repaint's reads before it
+/// reads every provider again. Every change to what the menu bar shows
+/// already repaints in full, so this only bounds how long a missed path could
+/// leave the menu bar behind.
+const TRAY_REREAD_SECS: u64 = 60;
+
+/// The views and layout the last full repaint settled on, kept so the
+/// once-per-second tick can redraw countdowns without cloning every
+/// provider's snapshot (and its quota JSON) again.
+struct TrayScene {
+    /// Wall-clock second the views were read.
+    read_at: u64,
+    combined: bool,
+    views: Vec<ProviderView>,
+}
+
+/// Whether views read at `read_at` can still stand in for a fresh read. A
+/// clock that went backwards, or jumped forward over a sleep, rereads at once.
+fn scene_is_current(read_at: u64, now: u64) -> bool {
+    now >= read_at && now - read_at < TRAY_REREAD_SECS
 }
 
 /// Tells the renderer a preference write failed. The message is generic on
@@ -492,17 +492,32 @@ fn view_from_reading(
         present: present && selected.is_some(),
         remaining: selected.as_ref().map(remaining_percent).unwrap_or(0.0),
         resets_at: selected.as_ref().and_then(|window| window.resets_at),
-        incoming: incoming && provider.follows_reset_radar(),
-        stale: stale_age(reading.updated_at, now).is_some(),
+        ..MeterSegment::default()
     };
-    ProviderView {
+    let mut view = ProviderView {
         provider,
         seg,
         windows,
         selected,
         updated_at: reading.updated_at,
         present,
-    }
+    };
+    retime(&mut view, now, incoming);
+    view
+}
+
+/// Re-derives the parts of a view that change with the clock alone (the stale
+/// marker and the radar's ⚡), so a view read earlier renders as a fresh read
+/// would. Countdowns take `now` when they are formatted.
+fn retime(view: &mut ProviderView, now: u64, incoming: bool) {
+    view.seg.stale = stale_age(view.updated_at, now).is_some();
+    view.seg.incoming = incoming && view.provider.follows_reset_radar();
+}
+
+/// Whether an announced Codex reset is still pending at `now`.
+fn reset_incoming(app: &AppHandle, now: u64) -> bool {
+    app.try_state::<ResetRadar>()
+        .is_some_and(|radar| radar.incoming_at(now))
 }
 
 async fn all_provider_views(
@@ -510,9 +525,7 @@ async fn all_provider_views(
     prefs: &crate::prefs::AppPrefs,
     now: u64,
 ) -> Vec<ProviderView> {
-    let incoming = app
-        .try_state::<ResetRadar>()
-        .is_some_and(|radar| radar.incoming_at(now));
+    let incoming = reset_incoming(app, now);
     let Some(meters) = app.try_state::<Meters>() else {
         return Vec::new();
     };
@@ -540,8 +553,14 @@ fn shows_combined_item(prefs: &crate::prefs::AppPrefs, views: &[ProviderView]) -
 
 /// Repaints the menu bar in whichever layout the user chose, toggling the
 /// visibility of the combined item versus the per-provider items so only one
-/// layout is on screen at a time.
+/// layout is on screen at a time. Everything that changes what the menu bar
+/// shows calls this; the once-per-second tick calls [`tick_unified_tray`].
 pub async fn refresh_unified_tray(app: &AppHandle) {
+    let Some(cache) = app.try_state::<TrayRenderCache>() else {
+        return;
+    };
+    // Held to the end, so repaints never interleave (see `TrayRenderCache`).
+    let mut scene = cache.scene.lock().await;
     let Some(prefs) = app.try_state::<PrefsStore>().map(|store| store.get()) else {
         return;
     };
@@ -561,22 +580,69 @@ pub async fn refresh_unified_tray(app: &AppHandle) {
             .map(|view| view.provider)
             .collect();
         paint_combined_icon(app, &showing);
-        let segments: Vec<MeterSegment> = views.iter().map(|view| view.seg).collect();
-        let title = combined_title(&segments, now);
-        let tooltip = unified_tooltip(&views, now);
-        paint(app, TRAY_ID, &title, &tooltip);
-    } else {
-        for view in &views {
-            if !view.present {
-                continue;
-            }
-            let title = combined_title(&[view.seg], now);
-            let tooltip = provider_tooltip(view, now);
-            paint(app, view.provider.tray_id(), &title, &tooltip);
-        }
+    }
+    for (id, title, tooltip) in labels(combined, &views, now) {
+        paint(app, id, &title, &tooltip);
     }
 
     sync_menus(app, &prefs, &views, combined);
+    *scene = Some(TrayScene {
+        read_at: now,
+        combined,
+        views,
+    });
+}
+
+/// The once-per-second tick. Countdowns, stale markers and the ⚡ change with
+/// the clock alone, so this redraws titles and tooltips from the views the
+/// last full repaint read instead of reading every provider again. It reads
+/// in full when there is no scene yet or it is `TRAY_REREAD_SECS` old.
+pub async fn tick_unified_tray(app: &AppHandle) {
+    let Some(cache) = app.try_state::<TrayRenderCache>() else {
+        return;
+    };
+    {
+        let mut scene = cache.scene.lock().await;
+        let now = now_unix_seconds();
+        if let Some(scene) = scene
+            .as_mut()
+            .filter(|scene| scene_is_current(scene.read_at, now))
+        {
+            let incoming = reset_incoming(app, now);
+            for view in &mut scene.views {
+                retime(view, now, incoming);
+            }
+            for (id, title, tooltip) in labels(scene.combined, &scene.views, now) {
+                paint(app, id, &title, &tooltip);
+            }
+            return;
+        }
+    }
+    refresh_unified_tray(app).await;
+}
+
+/// The title and tooltip of every item on screen: the part of a repaint that
+/// changes with the clock, which the tick redoes on its own.
+fn labels(combined: bool, views: &[ProviderView], now: u64) -> Vec<(&'static str, String, String)> {
+    if combined {
+        let segments: Vec<MeterSegment> = views.iter().map(|view| view.seg).collect();
+        return vec![(
+            TRAY_ID,
+            combined_title(&segments, now),
+            unified_tooltip(views, now),
+        )];
+    }
+    views
+        .iter()
+        .filter(|view| view.present)
+        .map(|view| {
+            (
+                view.provider.tray_id(),
+                combined_title(&[view.seg], now),
+                provider_tooltip(view, now),
+            )
+        })
+        .collect()
 }
 
 fn set_visible(app: &AppHandle, id: &'static str, visible: bool) {
@@ -599,27 +665,38 @@ fn set_visible(app: &AppHandle, id: &'static str, visible: bool) {
     });
 }
 
+/// Sets whichever of the title and tooltip changed. In the compact layout with
+/// several tools the title holds still while the tooltip's countdowns tick,
+/// and every title set is an AppKit `setTitle` plus a re-measure of the
+/// status item, changed text or not.
 fn paint(app: &AppHandle, id: &'static str, title: &str, tooltip: &str) {
-    {
+    let (title, tooltip) = {
         let cache = app.state::<TrayRenderCache>();
         let mut map = cache
             .labels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map
-            .get(id)
-            .is_some_and(|(last_title, last_tip)| last_title == title && last_tip == tooltip)
-        {
+        let last = map.get(id);
+        let new_title = last.is_none_or(|(shown, _)| shown != title);
+        let new_tooltip = last.is_none_or(|(_, shown)| shown != tooltip);
+        if !new_title && !new_tooltip {
             return;
         }
         map.insert(id, (title.to_owned(), tooltip.to_owned()));
-    }
+        (
+            new_title.then(|| title.to_owned()),
+            new_tooltip.then(|| tooltip.to_owned()),
+        )
+    };
     let handle = app.clone();
-    let title = title.to_owned();
-    let tooltip = tooltip.to_owned();
     let _ = app.run_on_main_thread(move || {
         if let Some(tray) = handle.tray_by_id(id) {
-            let _ = tray.set_title(Some(title));
+            if let Some(title) = title {
+                let _ = tray.set_title(Some(title));
+            }
+            let Some(tooltip) = tooltip else {
+                return;
+            };
             // Shell_NotifyIcon limits tooltip text to 127 UTF-16 code units.
             #[cfg(target_os = "windows")]
             let tooltip: String = {
@@ -639,8 +716,7 @@ fn paint(app: &AppHandle, id: &'static str, title: &str, tooltip: &str) {
 
 /// Compact layout: one colored bar per tool currently in the title, in the
 /// same order as the percentages. A lone tool gets its full logo instead.
-/// Cached by which tools are showing so the 1s tick does not rebuild AppKit
-/// images.
+/// Cached by which tools are showing so repaints do not rebuild AppKit images.
 fn paint_combined_icon(app: &AppHandle, providers: &[Provider]) {
     let signature = if providers.is_empty() {
         "brand".to_owned()
@@ -916,17 +992,13 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 "https://github.com/abdelrahmanmagdii/usage-tracker",
             );
         }
-        "show-onboarding" => {
-            if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "macos")]
-                crate::activate_app();
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-            let _ = app.emit("usagebar://show-onboarding", ());
+        "show-onboarding" => crate::popover::show_setup_guide(app),
+        "show-crash-report" => {
+            crate::crashlog::reveal_report();
+            // A report deleted while the app ran clears the flag; the menu
+            // drops the item on this repaint.
+            refresh_tray(app);
         }
-        "show-crash-report" => crate::crashlog::reveal_report(),
         "show-codex-widget" => {
             let _ = crate::commands::show_codex_widget(app);
         }
@@ -943,7 +1015,7 @@ fn on_left_click(tray: &tauri::tray::TrayIcon, event: TrayIconEvent) {
         ..
     } = event
     {
-        toggle_main_window(tray.app_handle());
+        crate::popover::toggle(tray.app_handle());
     }
 }
 
@@ -1401,5 +1473,58 @@ mod tests {
         // The compact layout always uses the combined item.
         prefs.combined_tray = true;
         assert!(shows_combined_item(&prefs, &views));
+    }
+
+    #[test]
+    fn the_tick_rereads_after_a_minute_or_a_clock_jump() {
+        assert!(scene_is_current(1_000, 1_000));
+        assert!(scene_is_current(1_000, 1_000 + TRAY_REREAD_SECS - 1));
+        assert!(!scene_is_current(1_000, 1_000 + TRAY_REREAD_SECS));
+        // Woken from a long sleep, or the clock set back: read again at once.
+        assert!(!scene_is_current(1_000, 1_000 + 7_200));
+        assert!(!scene_is_current(1_000, 999));
+    }
+
+    #[test]
+    fn the_tick_draws_what_a_fresh_read_would() {
+        let prefs = crate::prefs::AppPrefs::default();
+        let found = reading(ConnectionState::Connected);
+        let read_at = found.updated_at.expect("sample reading has a time");
+        // The ⚡ ends at 1_500; the most-used sample window resets at 3_000,
+        // after the numbers turn stale.
+        let incoming = |now: u64| now < 1_500;
+        let read = |now: u64| -> Vec<ProviderView> {
+            Provider::ALL
+                .into_iter()
+                .map(|provider| view_from_reading(provider, &prefs, now, &found, incoming(now)))
+                .collect()
+        };
+        let stale_at = read_at + TRAY_STALE_AFTER_SECS;
+        let mut scene = read(read_at);
+        for now in [
+            read_at,
+            1_499,
+            1_500,
+            stale_at - 1,
+            stale_at,
+            2_999,
+            3_000,
+            3_061,
+        ] {
+            for view in &mut scene {
+                retime(view, now, incoming(now));
+            }
+            for combined in [true, false] {
+                assert_eq!(
+                    labels(combined, &scene, now),
+                    labels(combined, &read(now), now),
+                    "now {now}, combined {combined}"
+                );
+            }
+            // The markers really do come and go on the cached scene.
+            let title = &labels(true, &scene, now)[0].1;
+            assert_eq!(title.starts_with('⚡'), now < 1_500, "{title}");
+            assert_eq!(title.contains('~'), now >= stale_at, "{title}");
+        }
     }
 }

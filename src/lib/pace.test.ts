@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { projectedRunOut } from "./history";
 import { freshness } from "./time";
-import { shouldLoad } from "../features/tibo-watch/useResetEvents";
 import type { QuotaSnapshot } from "../types/codex";
 
 const now = Date.parse("2026-10-03T12:00:00Z");
@@ -42,14 +41,5 @@ describe("freshness", () => {
     expect(freshness(now / 1000 - 20 * 60, now)).toEqual({ label: "Updated 20m ago", stale: false });
     expect(freshness(now / 1000 - 40 * 60, now)).toEqual({ label: "Updated 40m ago", stale: true });
     expect(freshness(null, now)).toBeNull();
-  });
-});
-
-describe("shouldLoad", () => {
-  it("polls every five minutes, and on focus/wake after a short gap", () => {
-    expect(shouldLoad(now - 4 * 60_000, now, false)).toBe(false);
-    expect(shouldLoad(now - 5 * 60_000, now, false)).toBe(true);
-    expect(shouldLoad(now - 10_000, now, true)).toBe(false);
-    expect(shouldLoad(now - 45_000, now, true)).toBe(true);
   });
 });

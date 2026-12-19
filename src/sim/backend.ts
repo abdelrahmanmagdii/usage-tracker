@@ -13,7 +13,7 @@ import { SIM_PROVIDERS, simScope, type SimModel, type SimProvider } from "./mode
 import { currentWindowSamples, projectedRunOut } from "../lib/history";
 import { CURSOR_KEYS_URL, INVALID_KEY_MESSAGE, isValidKey } from "../lib/cursorKey";
 import { isOptIn, type ProviderId } from "../lib/providers";
-import type { QuotaSnapshot } from "../types/codex";
+import type { QuotaSnapshot, ResetEvent } from "../types/codex";
 
 type Json = Record<string, unknown>;
 
@@ -280,7 +280,48 @@ export type BackendOptions = {
   refreshLatency: [number, number];
   emit: (event: string, payload: unknown) => void;
   log: (entry: Omit<SimLogEntry, "at" | "simAt">) => void;
+  /** What reset_feed would have polled; none by default. */
+  resetEvents?: ResetEvent[];
 };
+
+/**
+ * The reset feed a simulation starts with: one surprise reset two days ago,
+ * one scheduled reset that landed, and optionally one announced to land
+ * `announcedResetInMinutes` after the start.
+ */
+export function resetFeedFixture(startMs: number, announcedResetInMinutes?: number): ResetEvent[] {
+  const at = (hoursBefore: number) => new Date(startMs - hoursBefore * 3_600_000).toISOString();
+  const events: ResetEvent[] = [
+    {
+      id: "sim-tibo-landed",
+      announcedAt: at(52),
+      source: "tibo",
+      text: "Reset all propagated. Enjoy.",
+      sourceUrl: "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/simlanded",
+    },
+    {
+      id: "sim-tibo-scheduled",
+      announcedAt: at(70),
+      occursAt: at(55),
+      source: "tibo",
+      text: "Global reset landing tomorrow 10am PST for all paid ChatGPT accounts.",
+      plansAffected: ["Plus", "Pro"],
+      sourceUrl: "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/simscheduled",
+    },
+  ];
+  if (announcedResetInMinutes !== undefined) {
+    events.unshift({
+      id: "sim-tibo-incoming",
+      announcedAt: at(0.25),
+      occursAt: new Date(startMs + announcedResetInMinutes * 60_000).toISOString(),
+      source: "tibo",
+      text: `Loading a full reset for all paid accounts in about ${announcedResetInMinutes} minutes.`,
+      plansAffected: ["Plus", "Pro"],
+      sourceUrl: "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/simincoming",
+    });
+  }
+  return events;
+}
 
 /** What the Rust side would hold in its managers and prefs store. */
 export class SimBackend {
@@ -288,7 +329,7 @@ export class SimBackend {
   readonly clock: SimClock;
   prefs: SimPrefs;
   autostart: boolean;
-  resetIncomingUntil: number | null = null;
+  readonly resetEvents: ResetEvent[];
   readonly states = new Map<SimProvider, ProviderStatePayload>();
   readonly notifications: Array<{ simAt: string; title: string; body: string }> = [];
   private readonly lastGood = new Map<string, { rateLimits: unknown; updatedAt: number; usage?: unknown }>();
@@ -306,6 +347,7 @@ export class SimBackend {
     this.clock = options.clock;
     this.prefs = options.prefs;
     this.autostart = options.autostart;
+    this.resetEvents = options.resetEvents ?? [];
     const t = this.nowSecs();
     for (const provider of SIM_PROVIDERS) {
       this.recoverLastGood(provider, t);
@@ -471,9 +513,17 @@ export class SimBackend {
     return out;
   }
 
+  /** Whether an announced reset is still to come (reset_feed::incoming_until). */
+  resetIncoming(now: number): boolean {
+    return this.resetEvents.some(
+      (event) => event.source !== "detected" && event.occursAt !== undefined && Date.parse(event.occursAt) / 1000 > now,
+    );
+  }
+
   /** The menu-bar title(s) the Rust tray would show right now. */
   trayTitles(): { combined: boolean; titles: Array<{ provider: SimProvider; title: string }>; title: string } {
     const now = this.nowSecs();
+    const incoming = this.resetIncoming(now);
     const segments: Array<{ provider: SimProvider; remaining: number; resetsAt?: number; stale: boolean; incoming: boolean }> = [];
     for (const provider of SIM_PROVIDERS) {
       const state = this.states.get(provider);
@@ -489,7 +539,7 @@ export class SimBackend {
         remaining: Math.max(0, Math.min(100, 100 - selected.usedPercent)),
         resetsAt: selected.resetsAt,
         stale: state.updatedAt != null && now - state.updatedAt >= TRAY_STALE_AFTER_SECS,
-        incoming: provider === "codex" && this.resetIncomingUntil !== null && this.resetIncomingUntil > now,
+        incoming: provider === "codex" && incoming,
       });
     }
     const decorate = (text: string, seg: (typeof segments)[number]) => {
@@ -631,8 +681,12 @@ export class SimBackend {
         // Persisted, but not broadcast (commands::complete_onboarding).
         this.updatePrefs((prefs) => void (prefs.onboardingComplete = true), false);
         return ok(null);
-      case "set_reset_incoming":
-        this.resetIncomingUntil = typeof args.until === "number" ? args.until : null;
+      case "get_reset_events":
+        return ok(this.resetEvents);
+      // Reset notifications are posted by reset_feed/notify.rs and are not
+      // simulated: these only take the hand-over.
+      case "notify_detected_resets":
+      case "import_notified_reset_ids":
         return ok(null);
       case "open_post_url": {
         const url = String(args.url ?? "");
@@ -651,6 +705,9 @@ export class SimBackend {
       case "clear_cursor_api_key":
         this.cursorKeySaved = false;
         return ok(null);
+      case "popover_ready":
+        // No tray here to have asked for the setup guide (popover.rs).
+        return ok(false);
       case "hide_window":
       case "show_dashboard":
       case "quit_app":

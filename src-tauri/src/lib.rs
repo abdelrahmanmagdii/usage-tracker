@@ -14,9 +14,11 @@ mod notifications;
 mod official_cli;
 mod opencode;
 mod platform;
+mod popover;
 mod prefs;
 mod provider;
 mod registry;
+mod reset_feed;
 mod statusline;
 mod tray;
 mod updates;
@@ -87,7 +89,7 @@ pub(crate) fn activate_app() {
 /// and zoom had nothing to do here anyway: an `Accessory` app has no Dock icon
 /// to restore a miniaturized window from, and the window is fixed-size.
 #[cfg(target_os = "macos")]
-fn hide_native_window_buttons(window: &tauri::WebviewWindow) {
+pub(crate) fn hide_native_window_buttons(window: &tauri::WebviewWindow) {
     use objc2_app_kit::{NSWindow, NSWindowButton};
 
     let Ok(ptr) = window.ns_window() else {
@@ -96,8 +98,8 @@ fn hide_native_window_buttons(window: &tauri::WebviewWindow) {
     if ptr.is_null() {
         return;
     }
-    // Tauri hands back the `NSWindow` backing this webview window, and setup
-    // runs on the main thread, where AppKit views may be touched.
+    // Tauri hands back the `NSWindow` backing this webview window, and the
+    // popover is built on the main thread, where AppKit views may be touched.
     let ns_window: &NSWindow = unsafe { &*(ptr as *const NSWindow) };
     for kind in [
         NSWindowButton::CloseButton,
@@ -163,10 +165,12 @@ pub fn run() {
             app.manage(alerts::UsageAlerts::default());
             app.manage(notifications::NotificationLog::default());
             app.manage(tray::ResetRadar::default());
+            reset_feed::install(app);
             app.manage(tray::TrayMenuState::default());
             app.manage(tray::TrayRenderCache::default());
             app.manage(updates::UpdateStatus::default());
             app.manage(platform::WidgetPlacement::default());
+            popover::install(app)?;
             // Every provider's manager, plus the list the tray and watchdogs
             // iterate. Before the tray, which reads it on every repaint.
             registry::install(app);
@@ -200,58 +204,25 @@ pub fn run() {
                 demo::spawn_control(app.handle().clone());
             } else {
                 updates::spawn_periodic_checks(app.handle());
-            }
-
-            #[cfg(target_os = "macos")]
-            if let Some(window) = app.get_webview_window("main") {
-                use window_vibrancy::{
-                    apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState,
-                };
-                // Minimize/zoom/closable are all set in tauri.conf.json, which
-                // applies them when the window is created. They are deliberately
-                // not re-set at runtime here.
-                hide_native_window_buttons(&window);
-                #[cfg(debug_assertions)]
-                if let Err(error) = apply_vibrancy(
-                    &window,
-                    NSVisualEffectMaterial::Popover,
-                    Some(NSVisualEffectState::Active),
-                    Some(16.0),
-                ) {
-                    eprintln!("usagebar: vibrancy unavailable: {error}");
-                }
-                #[cfg(not(debug_assertions))]
-                let _ = apply_vibrancy(
-                    &window,
-                    NSVisualEffectMaterial::Popover,
-                    Some(NSVisualEffectState::Active),
-                    Some(16.0),
-                );
+                reset_feed::spawn(app.handle());
             }
 
             #[cfg(any(debug_assertions, target_os = "windows"))]
             if !cfg!(target_os = "windows") || !std::env::args_os().any(|arg| arg == "--startup") {
-                if let Some(window) = app.get_webview_window("main") {
-                    if demo::enabled() {
-                        demo::place_popover(&window);
-                        let _ = window.set_always_on_top(true);
-                    }
-                    window.show()?;
-                    window.set_focus()?;
-                }
+                popover::show(app.handle())?;
             }
 
-            // Every provider shares one tray coordinator, so a single repaint per
-            // tick keeps the menu-bar countdown live. Refreshing once (rather
-            // than once per manager, as before) halves the per-second work and
-            // removes a redundant second pass over the same AppKit items.
+            // Countdowns show seconds whenever a window resets within a day,
+            // so the menu bar ticks once a second. The tick only redraws the
+            // clock-driven text; anything that changes the meters or the
+            // settings repaints in full on its own (`refresh_unified_tray`).
             let tray_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
-                    tray::refresh_unified_tray(&tray_handle).await;
+                    tray::tick_unified_tray(&tray_handle).await;
                     #[cfg(target_os = "windows")]
                     if provider::now_unix_seconds() % 5 == 0 {
                         let handle = tray_handle.clone();
@@ -267,22 +238,28 @@ pub fn run() {
             registry::spawn_refreshers(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Cmd+W and any programmatic close still route through here; the
-            // window is a popover, so it hides instead of being destroyed.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // windows hide instead of closing. The popover's is destroyed a
+            // while later on macOS (`popover::hide`).
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
-                #[cfg(target_os = "macos")]
-                hide_app();
+                if window.label() == popover::LABEL {
+                    popover::hide(window.app_handle());
+                } else {
+                    let _ = window.hide();
+                }
             }
+            WindowEvent::Destroyed if window.label() == popover::LABEL => {
+                popover::destroyed(window.app_handle());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::disconnect_claude_statusline,
             commands::disconnect_antigravity_statusline,
             commands::get_provider_state,
             commands::refresh_provider,
-            commands::set_reset_incoming,
             commands::get_app_prefs,
             commands::complete_onboarding,
             commands::get_tray_windows,
@@ -299,6 +276,9 @@ pub fn run() {
             notifications::get_notification_status,
             notifications::request_notification_permission,
             notifications::post_usage_notification,
+            reset_feed::get_reset_events,
+            reset_feed::notify_detected_resets,
+            reset_feed::import_notified_reset_ids,
             commands::open_post_url,
             commands::cursor_api_key_status,
             commands::set_cursor_api_key,
@@ -315,8 +295,18 @@ pub fn run() {
             commands::hide_codex_widget,
             commands::reset_widget_position,
             commands::is_demo_mode,
-            commands::quit_app
+            commands::quit_app,
+            popover::popover_ready
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running UsageBar");
+        .build(tauri::generate_context!())
+        .expect("error while running UsageBar")
+        .run(|_app, event| {
+            // A menu-bar app lives on with no window at all. Quit and
+            // restart-to-update pass an exit code and still exit.
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() && popover::OUTLIVES_WINDOWS {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

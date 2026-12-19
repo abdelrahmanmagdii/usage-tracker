@@ -28,7 +28,7 @@ through, so it keeps working while app internals are refactored:
   Every command in `src-tauri/src/commands.rs` is answered by
   `src/sim/backend.ts` (`get_provider_state`, `refresh_provider`, `get_app_prefs`,
   `get_tray_windows`, all `set_*` settings, `complete_onboarding`,
-  `is_demo_mode`, `get_autostart`, `set_reset_incoming`, `open_post_url`,
+  `is_demo_mode`, `get_autostart`, `get_reset_events`, `open_post_url`,
   the Cursor API key commands (an in-memory flag; nothing is stored),
   window commands, the notification plugin). Events — `<provider>://state`,
   `usagebar://prefs`, `usagebar://show-onboarding`, `usagebar://demo` — go
@@ -42,9 +42,9 @@ through, so it keeps working while app internals are refactored:
 - **`Date`** — replaced by a subclass whose "now" comes from a simulated
   clock with a speed multiplier. Timers stay real, so the app's one-second
   tick sees `speed` simulated seconds per tick.
-- **`fetch`** — the reset feed (`raw.githubusercontent.com/.../resets.json`)
-  and the Bluesky relays get fixtures; any other cross-origin request is
-  refused and logged. A simulation is offline and repeatable.
+- **`fetch`** — any cross-origin request is refused and logged. A
+  simulation is offline and repeatable. (The reset feed and the Bluesky
+  relays are read by the backend, so `get_reset_events` serves a fixture.)
 - **`Notification`** — records instead of showing (`window.__sim.notifications`).
 - **localStorage** — the app's `codex-meter.*` keys are cleared at boot, then
   `codex-meter.quota-history.v1` is seeded from the same model the backend
@@ -80,6 +80,10 @@ through, so it keeps working while app internals are refactored:
   `alerts.rs` firing rules: at most once per window, ≥30 min of samples,
   confirmed on two refreshes in a row, run-out within 3 h and at least
   max(30 min, 10% of the window) before the reset, below the top threshold.
+- **Reset feed**: `get_reset_events` serves the fixture in `resetFeedFixture`.
+  Reset notifications (announced, landed, detected) are posted by the Rust
+  backend (`reset_feed`) and are not simulated; `notify_detected_resets`
+  only takes the hand-over.
 - **Tray title**: `__sim.tray()` returns what the Rust tray would show
   (combined `53% · 9% · …`, `~` when stale, `⚡` while a reset is incoming).
 
@@ -117,7 +121,7 @@ activity uses UTC hours so it does not depend on the machine's time zone
 | `alerts=0` | on | usage-alerts pref |
 | `pace=0` | on | pace-alerts pref (only fires while usage alerts are on) |
 | `alert=42` | per scenario | announce a Codex reset this many minutes after the start |
-| `feed` | `fixture` | `fixture`, `empty`, or `live` (let feed/Bluesky requests through) |
+| `feed` | `fixture` | `fixture` or `empty`: what `get_reset_events` serves |
 | `demo` | off | `is_demo_mode` → true (header says "Demo data", no reset-feed polling) |
 | `notify` | `granted` | `Notification.permission`: `granted`, `denied`, `default` |
 | `latency` | `650` | refresh latency in ms (randomised ±50%) |

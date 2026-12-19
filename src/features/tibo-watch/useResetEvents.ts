@@ -1,105 +1,50 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { ResetEvent } from "../../types/codex";
-import { demoMode } from "../../lib/demo";
-import { CombinedResetEventProvider } from "./provider";
+import { DETECTED_RESET_EVENT } from "../../lib/history";
+import { combineEvents, localResetEvents } from "./provider";
 
-const REFRESH_MS = 5 * 60 * 1000;
-// Timers freeze while the Mac sleeps, so a short tick checks wall-clock time
-// and catches up within a minute of waking instead of up to five.
-const TICK_MS = 60 * 1000;
-// Focus and wake events can arrive in bursts; one fetch covers them all.
-const MIN_GAP_MS = 30 * 1000;
-const SHARED_EVENTS_KEY = "codex-meter.shared-reset-events.v1";
+/** Carries the backend's whole list whenever it changes (reset_feed/mod.rs). */
+const RESET_EVENTS = "usagebar://reset-events";
 
 /**
- * Last poll's events, shown until the first live poll lands. Entries are
- * checked for the fields every consumer dereferences, so one corrupt entry
- * cannot crash the popover on launch. They are not re-normalized: that would
- * drop the `sample` flag that keeps sample events out of notifications.
- */
-export function readCachedEvents(): ResetEvent[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(SHARED_EVENTS_KEY) ?? "[]");
-    return Array.isArray(value)
-      ? value.filter(
-          (event): event is ResetEvent =>
-            typeof event === "object" &&
-            event !== null &&
-            typeof (event as ResetEvent).id === "string" &&
-            typeof (event as ResetEvent).announcedAt === "string" &&
-            typeof (event as ResetEvent).source === "string",
-        )
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Whether a poll is due, given the last load and whether this is a nudge (focus/wake). */
-export function shouldLoad(lastLoadMs: number, nowMs: number, nudge: boolean): boolean {
-  const elapsed = nowMs - lastLoadMs;
-  return nudge ? elapsed >= MIN_GAP_MS : elapsed >= REFRESH_MS;
-}
-
-/**
- * Announced and locally detected resets, polled often enough that an
- * "arriving within the hour" announcement still leaves time to spend the
- * current window, and again as soon as the Mac wakes or the popover opens.
+ * Announced resets, kept current by the backend, plus the ones detected on
+ * this machine. The backend polls on its own and again when the popover
+ * opens, so this only reads and listens.
  */
 export function useResetEvents(): ResetEvent[] {
-  const [events, setEvents] = useState<ResetEvent[]>(readCachedEvents);
-  const providerRef = useRef<CombinedResetEventProvider | null>(null);
-  providerRef.current ??= new CombinedResetEventProvider();
+  const [announced, setAnnounced] = useState<ResetEvent[]>([]);
+  const [local, setLocal] = useState<ResetEvent[]>(localResetEvents);
 
   useEffect(() => {
+    const reread = () => setLocal(localResetEvents());
+    window.addEventListener(DETECTED_RESET_EVENT, reread);
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return () => window.removeEventListener(DETECTED_RESET_EVENT, reread);
+    }
     let active = true;
-    let lastLoad = 0;
-    // A focus nudge can start a poll while a slow one is still out. Results
-    // apply in the order the polls started, so an older response arriving
-    // late never replaces a newer one.
-    let requests = 0;
-    let applied = 0;
-    const load = (nudge = false) => {
-      const now = Date.now();
-      if (lastLoad && !shouldLoad(lastLoad, now, nudge)) return;
-      lastLoad = now;
-      const request = ++requests;
-      void providerRef.current
-        ?.listEvents()
-        .then((next) => {
-          if (!active || request < applied) return;
-          applied = request;
-          setEvents(next);
-          try {
-            localStorage.setItem(SHARED_EVENTS_KEY, JSON.stringify(next));
-          } catch {
-            /* Cache is an optimization; live state is already updated. */
-          }
-        })
-        .catch(() => undefined);
-    };
-    const nudge = () => load(true);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") nudge();
-    };
-    // Demo mode is sample quotas only: do not call the reset feed or Bluesky.
-    let interval = 0;
-    void demoMode().then((demo) => {
-      if (!active || demo) return;
-      load();
-      interval = window.setInterval(() => load(), TICK_MS);
-      window.addEventListener("focus", nudge);
-      window.addEventListener("online", nudge);
-      document.addEventListener("visibilitychange", onVisibility);
+    // A change can be broadcast while the first read is out; the broadcast
+    // is newer, so the read must not roll it back.
+    let heard = false;
+    const unlisten = listen<ResetEvent[]>(RESET_EVENTS, (event) => {
+      if (!active) return;
+      heard = true;
+      setAnnounced(event.payload);
     });
+    // Subscribe first, so no change falls between the read and the listener.
+    void unlisten
+      .then(() => invoke<ResetEvent[]>("get_reset_events"))
+      .then((events) => {
+        if (active && !heard) setAnnounced(events);
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
-      window.clearInterval(interval);
-      window.removeEventListener("focus", nudge);
-      window.removeEventListener("online", nudge);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener(DETECTED_RESET_EVENT, reread);
+      void unlisten.then((off) => off());
     };
   }, []);
 
-  return events;
+  return useMemo(() => combineEvents([announced, local]), [announced, local]);
 }

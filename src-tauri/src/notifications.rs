@@ -55,10 +55,11 @@ impl Source {
         }
     }
 
+    /// The webview only sends the test alert; reset alerts are posted by
+    /// `reset_feed`.
     fn from_command(value: &str) -> Option<Source> {
         match value {
             "test" => Some(Source::Test),
-            "reset" => Some(Source::Reset),
             _ => None,
         }
     }
@@ -218,7 +219,7 @@ pub async fn post(app: &AppHandle, title: &str, body: &str) -> Result<(), String
         .map_err(|error| error.to_string())
 }
 
-fn blocked_message(permission: Permission) -> Option<&'static str> {
+pub(crate) fn blocked_message(permission: Permission) -> Option<&'static str> {
     match permission {
         Permission::Granted | Permission::Unknown => None,
         Permission::NotDetermined => Some("Notification permission has not been granted yet."),
@@ -368,9 +369,9 @@ mod tests {
     }
 
     #[test]
-    fn commands_accept_only_test_and_reset_sources() {
+    fn commands_accept_only_the_test_source() {
         assert_eq!(Source::from_command("test"), Some(Source::Test));
-        assert_eq!(Source::from_command("reset"), Some(Source::Reset));
+        assert_eq!(Source::from_command("reset"), None);
         assert_eq!(Source::from_command("pace"), None);
     }
 

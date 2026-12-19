@@ -547,7 +547,9 @@ fn open_refresh_due(updated_at: Option<u64>, last_open_check: u64, now: u64) -> 
 
 /// Opening the popover re-checks every shown meter whose data is more than a
 /// minute old, at the user's pace: each provider's own minimum still holds.
+/// The reset feed is polled too, unless it just was.
 pub fn refresh_on_open(app: &AppHandle) {
+    crate::reset_feed::poll_on_open(app);
     let Some(meters) = app.try_state::<Meters>() else {
         return;
     };

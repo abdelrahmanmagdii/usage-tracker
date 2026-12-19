@@ -223,6 +223,33 @@ describe("App", () => {
     expect(within(guide).queryByText("Cursor")).toBeNull();
   });
 
+  describe("ready signal", () => {
+    const readyCalls = () => ipc.invoke.mock.calls.filter(([command]) => command === "popover_ready").length;
+
+    it("waits for prefs and every meter's first reading, then says so once", async () => {
+      let resolveCursor!: (value: CodexBackendState) => void;
+      ipc.invoke.mockImplementation(async (command: string, args?: { provider?: string }) => {
+        if (command === "get_provider_state" && args?.provider === "cursor") {
+          return new Promise((done) => { resolveCursor = done; });
+        }
+        return backend(command, args);
+      });
+      await renderApp();
+      // The backend's own "starting" is a reading; only the unanswered read holds it back.
+      expect(readyCalls()).toBe(0);
+      await act(async () => resolveCursor({ connection: "starting" }));
+      expect(readyCalls()).toBe(1);
+      emit("claude://state", reading(70));
+      expect(readyCalls()).toBe(1);
+    });
+
+    it("opens the setup guide when the tray asked for it while the page loaded", async () => {
+      ipc.states.popover_ready = true;
+      await renderApp();
+      expect(screen.getByRole("dialog", { name: "UsageBar setup" })).toBeTruthy();
+    });
+  });
+
   describe("Escape", () => {
     it("closes settings first, then hides the window", async () => {
       await renderApp();

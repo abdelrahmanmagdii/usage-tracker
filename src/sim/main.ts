@@ -9,7 +9,7 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { SimClock, installClock, parseDuration, parseStart, realNow } from "./clock";
 import { SIM_PROVIDERS, SCENARIOS, SimModel, scenarioById, type SimConnection, type SimProvider } from "./model";
-import { SimBackend, defaultPrefs, serializePrefs, type SimLogEntry, type SimPrefs } from "./backend";
+import { SimBackend, defaultPrefs, resetFeedFixture, serializePrefs, type SimLogEntry, type SimPrefs } from "./backend";
 import { installFetch, installNotifications } from "./network";
 import { clearAppStorage, seedHistory } from "./seed";
 import { mountHud } from "./hud";
@@ -83,6 +83,11 @@ function emit(event: string, payload: unknown): void {
 
 // ---- backend ---------------------------------------------------------------
 const latency = num("latency", 650);
+// Demo mode never polls the feed; `feed=empty` is a feed with nothing in it.
+const resetEvents =
+  flag("demo") || params.get("feed") === "empty"
+    ? []
+    : resetFeedFixture(startMs, params.has("alert") ? num("alert", 42) || 42 : scenario.announcedResetInMinutes);
 const backend = new SimBackend({
   model,
   clock,
@@ -92,20 +97,14 @@ const backend = new SimBackend({
   refreshLatency: [latency * 0.5, latency * 1.5],
   emit,
   log: record,
+  resetEvents,
 });
 
 const notifyPermission = (params.get("notify") ?? "granted") as NotificationPermission;
 installNotifications(notifyPermission, (notification) =>
   backend.notify(notification.title, notification.body ?? ""),
 );
-installFetch(
-  {
-    startMs,
-    mode: (params.get("feed") as "fixture" | "live" | "empty" | null) ?? "fixture",
-    announcedResetInMinutes: params.has("alert") ? num("alert", 42) || 42 : scenario.announcedResetInMinutes,
-  },
-  (message) => record({ kind: "warn", name: message }),
-);
+installFetch((message) => record({ kind: "warn", name: message }));
 
 const unhandled = new Set<string>();
 mockWindows(params.has("widget") ? "codex-widget" : "main");
