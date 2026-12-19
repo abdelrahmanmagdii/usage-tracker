@@ -1,6 +1,14 @@
 {
-  "updatedAt": "2026-12-12T15:56:54.704Z",
+  "updatedAt": "2026-12-19T08:35:24.407Z",
   "events": [
+    {
+      "id": "tibo-bsky-3n4ysjqfwxf26",
+      "announcedAt": "2026-12-19T05:41:43.000Z",
+      "occursAt": "2026-12-20T00:00:00.000Z",
+      "source": "tibo",
+      "text": "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+      "sourceUrl": "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/3n4ysjqfwxf26"
+    },
     {
       "id": "tibo-bsky-3n4h24j4rym2a",
       "announcedAt": "2026-12-12T04:09:55.000Z",
