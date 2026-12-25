@@ -1,6 +1,14 @@
 {
-  "updatedAt": "2026-12-19T08:35:24.407Z",
+  "updatedAt": "2026-12-25T23:24:40.164Z",
   "events": [
+    {
+      "id": "tibo-bsky-3n5jotnily42g",
+      "announcedAt": "2026-12-25T22:49:48.000Z",
+      "occursAt": "2026-12-26T00:00:00.000Z",
+      "source": "tibo",
+      "text": "Mostly propagated. Second reset landing tomorrow by 4pm PST. Enjoy the holidays.",
+      "sourceUrl": "https://bsky.app/profile/thsottiaux-bot.eurosky.social/post/3n5jotnily42g"
+    },
     {
       "id": "tibo-bsky-3n4ysjqfwxf26",
       "announcedAt": "2026-12-19T05:41:43.000Z",
